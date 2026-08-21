@@ -6,10 +6,13 @@
 Each source-shard's scatter output is a set of zstd-compressed Parquet files,
 one combined file per flush (``c{chunk:04d}.parquet``) containing all target
 shards' data sorted by ``(_SHARD_COL, _SORT_KEY_COL)``.  A msgpack sidecar
-(``metadata.msgpack``) records ``files -> [path, ...]``, a global
-``avg_item_bytes`` estimate used to size the external-sort decision, and
-exact per-target-shard payload bytes (``shard_bytes``) fed into
-:func:`zephyr.memory_budget.read_merge_fan_in` to size the merge plan.
+(``metadata.msgpack``) records ``files -> [path, ...]`` plus exact
+per-target-shard payload bytes and row counts (``shard_bytes``,
+``shard_rows``). A reducer's :class:`ScatterReader` sums those across every
+source shard's sidecar to get its own target's exact payload bytes and
+``avg_item_bytes``, fed into :func:`zephyr.memory_budget.read_merge_fan_in`
+to size the merge plan. Row width can vary sharply by target shard, so this
+average is computed per target rather than across a mapper's whole output.
 
 On the read side, each reducer scans only its target shard via
 ``pl.scan_parquet(path).filter(pl.col(_SHARD_COL) == target).drop(_SHARD_COL)``.
@@ -236,21 +239,22 @@ class _Sidecar:
 
     ``files`` lists the combined Parquet paths written during flushes; each file
     contains data for all target shards sorted by ``(_SHARD_COL, _SORT_KEY_COL)``.
-    ``shard_bytes`` maps target shard index to exact payload bytes written for
-    that shard across all files (used by reducers for the external-sort decision).
-    ``path`` is the mapper output directory the sidecar lives under.
+    ``shard_bytes`` and ``shard_rows`` map target shard index to the exact
+    payload bytes and row count written for that shard across all files, used
+    by reducers to size the external-sort merge plan. ``path`` is the mapper
+    output directory the sidecar lives under.
     """
 
     path: str
     files: list[str]
-    avg_item_bytes: float
     shard_bytes: dict[int, int]
+    shard_rows: dict[int, int]
 
     _encoder: ClassVar[msgspec.msgpack.Encoder] = msgspec.msgpack.Encoder()
     _decoder: ClassVar[msgspec.msgpack.Decoder] = msgspec.msgpack.Decoder()
     _files_field: ClassVar[str] = "files"
-    _avg_item_bytes_field: ClassVar[str] = "avg_item_bytes"
     _shard_bytes_field: ClassVar[str] = "shard_bytes"
+    _shard_rows_field: ClassVar[str] = "shard_rows"
 
     @staticmethod
     def meta_path(data_path: str) -> str:
@@ -259,14 +263,17 @@ class _Sidecar:
     def target_bytes(self, target_shard: int) -> int:
         return self.shard_bytes.get(target_shard, 0)
 
+    def target_rows(self, target_shard: int) -> int:
+        return self.shard_rows.get(target_shard, 0)
+
     def write(self) -> None:
         """Serialize this sidecar to ``path/metadata.msgpack``."""
         meta_path = self.meta_path(self.path)
         payload = self._encoder.encode(
             {
                 self._files_field: self.files,
-                self._avg_item_bytes_field: self.avg_item_bytes,
                 self._shard_bytes_field: {str(k): v for k, v in self.shard_bytes.items()},
+                self._shard_rows_field: {str(k): v for k, v in self.shard_rows.items()},
             }
         )
         with log_time(f"Writing scatter meta for {self.path} to {meta_path}", level=logging.DEBUG):
@@ -282,11 +289,12 @@ class _Sidecar:
         if not files:
             return None
         raw_shard_bytes = data.get(cls._shard_bytes_field, {})
+        raw_shard_rows = data.get(cls._shard_rows_field, {})
         return cls(
             path=data_path,
             files=[str(f) for f in files],
-            avg_item_bytes=float(data.get(cls._avg_item_bytes_field, 0)),
             shard_bytes={int(k): int(v) for k, v in raw_shard_bytes.items()},
+            shard_rows={int(k): int(v) for k, v in raw_shard_rows.items()},
         )
 
     @classmethod
@@ -324,6 +332,11 @@ def _unify_frame_schemas(frames: list[pl.LazyFrame]) -> list[pl.LazyFrame]:
         return frames
     unified = pl.concat([f.limit(0) for f in frames], how="diagonal_relaxed").collect_schema()
     return [f.cast(dict(unified)) for f in frames]
+
+
+def _fan_in_groups(frames: list[pl.LazyFrame], fan_in: int) -> list[list[pl.LazyFrame]]:
+    """Split frames into consecutive groups of at most fan_in, preserving order."""
+    return [frames[i : i + fan_in] for i in range(0, len(frames), fan_in)]
 
 
 def _merge_sorted_frames(
@@ -383,7 +396,7 @@ def _merge_sorted_frames(
                 len(frames),
                 fan_in,
             )
-            groups = [frames[i : i + fan_in] for i in range(0, len(frames), fan_in)]
+            groups = _fan_in_groups(frames, fan_in)
             runs: list[StoragePath] = []
             for run_index, group in enumerate(groups):
                 run_name = f"pass-{pass_index:04d}-run-{run_index:04d}.spill"
@@ -450,9 +463,9 @@ class ScatterReader:
         thousands of mappers.
         """
         files: list[tuple[str, list[str]]] = []
-        weighted_bytes = 0.0
         total_chunks = 0
         shard_payload_bytes = 0.0
+        shard_payload_rows = 0
 
         with log_time(
             f"Building ScatterReader for target shard {target_shard} "
@@ -460,11 +473,14 @@ class ScatterReader:
         ):
             for sidecar in _Sidecar.read_all(scatter_paths):
                 files.append((sidecar.path, sidecar.files))
-                weighted_bytes += sidecar.avg_item_bytes * len(sidecar.files)
                 total_chunks += len(sidecar.files)
                 shard_payload_bytes += sidecar.target_bytes(target_shard)
+                shard_payload_rows += sidecar.target_rows(target_shard)
 
-        avg_item_bytes = weighted_bytes / total_chunks if total_chunks > 0 else 0.0
+        # Computed from this target's own exact bytes and row count, not a
+        # mapper-wide average, so row width that varies by target (e.g. a
+        # skewed shuffle key) doesn't bias the merge-memory prediction.
+        avg_item_bytes = shard_payload_bytes / shard_payload_rows if shard_payload_rows > 0 else 0.0
 
         logger.info(
             "ScatterReader for shard %d: %d source files, %d total chunks, "
@@ -608,11 +624,11 @@ class ScatterWriter:
         # RecordBatch/DataFrame-native pipeline can feed frames directly.
         self._frames: list[pl.DataFrame] = []
         self._chunk_paths: list[str] = []
-        # Payload bytes written per target shard, recorded in the sidecar so
-        # reducers know their shard's exact data size for the external-sort
-        # decision without opening any chunk files.
+        # Payload bytes and row counts written per target shard, recorded in
+        # the sidecar so reducers know their own shard's exact data size and
+        # row width for the merge-memory plan without opening any chunk files.
         self._shard_bytes: defaultdict[int, int] = defaultdict(int)
-        self._avg_item_bytes: float = 0.0
+        self._shard_rows: defaultdict[int, int] = defaultdict(int)
         self._total_bytes_written: int = 0
         self._total_rows_written: int = 0
         self._n_chunks_written = 0
@@ -652,9 +668,12 @@ class ScatterWriter:
         flushed_bytes = int(buffer_sorted.estimated_size())
         self._total_bytes_written += flushed_bytes
         self._total_rows_written += len(buffer_sorted)
-        shard_sizes = buffer_sorted.group_by(_SHARD_COL).agg(pl.col(_PAYLOAD_COL).bin.size().sum().alias("bytes"))
-        for shard_val, nbytes in shard_sizes.iter_rows():
+        shard_sizes = buffer_sorted.group_by(_SHARD_COL).agg(
+            pl.col(_PAYLOAD_COL).bin.size().sum().alias("bytes"), pl.len().alias("rows")
+        )
+        for shard_val, nbytes, nrows in shard_sizes.iter_rows():
             self._shard_bytes[shard_val] += int(nbytes)
+            self._shard_rows[shard_val] += int(nrows)
 
         # Keep target shards local to as few row groups as practical so Polars
         # predicate pushdown can skip unrelated data. Cap the group count because
@@ -730,7 +749,7 @@ class ScatterWriter:
         with log_time(f"Flushing remaining buffer for {self._data_path}"):
             self._flush()
 
-        self._avg_item_bytes = (
+        mapper_avg_item_bytes = (
             self._total_bytes_written / self._total_rows_written if self._total_rows_written > 0 else 0.0
         )
 
@@ -740,15 +759,15 @@ class ScatterWriter:
             pre_close_flushes,
             self._n_chunks_written - pre_close_flushes,
             self._n_chunks_written,
-            self._avg_item_bytes,
+            mapper_avg_item_bytes,
         )
 
         with log_time(f"Writing scatter meta for {self._data_path}"):
             _Sidecar(
                 path=self._data_path,
                 files=list(self._chunk_paths),
-                avg_item_bytes=round(self._avg_item_bytes, 1),
                 shard_bytes=dict(self._shard_bytes),
+                shard_rows=dict(self._shard_rows),
             ).write()
 
         self._result = ListShard(refs=[MemChunk(items=[self._data_path])])
