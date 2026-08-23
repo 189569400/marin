@@ -338,7 +338,7 @@
             "properties": [
               {
                 "id": "decimals",
-                "value": 3
+                "value": 4
               }
             ]
           }
@@ -456,6 +456,7 @@
       "fieldConfig": {
         "defaults": {
           "unit": "short",
+          "decimals": 4,
           "custom": {
             "drawStyle": "line",
             "lineWidth": 2,
@@ -528,10 +529,10 @@
       "id": 10,
       "type": "trend",
       "title": "Training loss by step",
-      "description": "Training loss against Levanter step for all retained samples from the selected run. This panel ignores the Grafana time range and keeps the minimum and maximum loss in each sample group for series longer than 10,000 points. For a repeated step, the newest sample wins. Use this panel for the continuous curve. Use the attempt panel for outages and restarts.",
+      "description": "Training loss against Levanter step for the whole run, read from W&B rather than finelog. Finelog evicts telemetry segments once the namespace passes its storage policy, so a finelog query starts at the oldest retained step; the W&B run spans every restart back to step 0. The series is sampled server-side and the bridge caches it for a minute, so it lags the attempt panel. This panel ignores the Grafana time range. Use it for the continuous curve, and the attempt panel for outages and restarts.",
       "datasource": {
         "type": "yesoreyeram-infinity-datasource",
-        "uid": "finelog-marin"
+        "uid": "wandb"
       },
       "gridPos": {
         "h": 9,
@@ -542,6 +543,7 @@
       "fieldConfig": {
         "defaults": {
           "unit": "short",
+          "decimals": 4,
           "custom": {
             "drawStyle": "line",
             "lineWidth": 2,
@@ -550,7 +552,20 @@
             "spanNulls": false
           }
         },
-        "overrides": []
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "step"
+            },
+            "properties": [
+              {
+                "id": "decimals",
+                "value": 0
+              }
+            ]
+          }
+        ]
       },
       "options": {
         "xField": "step",
@@ -572,13 +587,17 @@
           "source": "url",
           "format": "table",
           "parser": "backend",
-          "url": "/query",
+          "url": "/history",
           "url_options": {
             "method": "GET",
             "params": [
               {
-                "key": "sql",
-                "value": "WITH paired AS (SELECT timestamp_ms, seq, execution_uid, name, value, MAX(CASE WHEN name = 'step' THEN value END) OVER (PARTITION BY execution_uid ORDER BY timestamp_ms, seq ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS step FROM \"telemetry_v1\" WHERE service = 'levanter' AND name IN ('step', 'train_loss') AND run_id IN (${run:sqlstring}) AND execution_uid IS NOT NULL AND process_index = '0'), losses AS (SELECT step, value AS train_loss, timestamp_ms, seq, ROW_NUMBER() OVER (PARTITION BY step ORDER BY timestamp_ms DESC, seq DESC) AS rn FROM paired WHERE name = 'train_loss' AND step IS NOT NULL), numbered AS (SELECT step, train_loss, ROW_NUMBER() OVER (ORDER BY step) AS point_index, COUNT(*) OVER () AS point_count FROM losses WHERE rn = 1), bucketed AS (SELECT step, train_loss, point_index, point_count, CAST(FLOOR(CAST(point_index - 1 AS DOUBLE) * 4999.0 / CAST(point_count AS DOUBLE)) AS BIGINT) AS point_bucket FROM numbered), ranked AS (SELECT step, train_loss, point_index, point_count, ROW_NUMBER() OVER (PARTITION BY point_bucket ORDER BY train_loss, step) AS min_rank, ROW_NUMBER() OVER (PARTITION BY point_bucket ORDER BY train_loss DESC, step DESC) AS max_rank FROM bucketed) SELECT step, train_loss FROM ranked WHERE point_index = 1 OR point_index = point_count OR min_rank = 1 OR max_rank = 1 ORDER BY step"
+                "key": "run",
+                "value": "${run}"
+              },
+              {
+                "key": "metric",
+                "value": "train/loss"
               }
             ]
           },
@@ -589,7 +608,7 @@
               "type": "number"
             },
             {
-              "selector": "train_loss",
+              "selector": "value",
               "text": "train loss",
               "type": "number"
             }
@@ -615,6 +634,7 @@
       "fieldConfig": {
         "defaults": {
           "unit": "short",
+          "decimals": 4,
           "custom": {
             "drawStyle": "line",
             "lineWidth": 2,
@@ -641,6 +661,10 @@
               {
                 "id": "custom.axisPlacement",
                 "value": "right"
+              },
+              {
+                "id": "decimals",
+                "value": 0
               },
               {
                 "id": "color",
@@ -1175,6 +1199,7 @@
       "fieldConfig": {
         "defaults": {
           "unit": "short",
+          "decimals": 4,
           "custom": {
             "drawStyle": "line",
             "lineWidth": 0,
@@ -1739,7 +1764,7 @@
       "id": 13,
       "type": "timeseries",
       "title": "Router health",
-      "description": "Routing entropy and router-bias bounds. The hero monitor warns below 5.92 entropy or above a bias magnitude of 400.",
+      "description": "Routing entropy, router margins, and router-bias bounds. The hero monitor warns below 5.92 entropy or above a bias magnitude of 400.",
       "datasource": {
         "type": "yesoreyeram-infinity-datasource",
         "uid": "finelog-marin"
@@ -1778,6 +1803,30 @@
             "matcher": {
               "id": "byName",
               "options": "bias min"
+            },
+            "properties": [
+              {
+                "id": "custom.axisPlacement",
+                "value": "right"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "margin max"
+            },
+            "properties": [
+              {
+                "id": "custom.axisPlacement",
+                "value": "right"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "margin min"
             },
             "properties": [
               {
@@ -1896,7 +1945,7 @@
             "params": [
               {
                 "key": "sql",
-                "value": "SELECT date_bin(INTERVAL '${__interval_ms} milliseconds', to_timestamp_millis(timestamp_ms)) AS t, AVG(CASE WHEN name = 'train_router_routing_entropy_mean' THEN value END) AS routing_entropy, MAX(CASE WHEN name = 'train_router_bias_max' THEN value END) AS router_bias_max, MIN(CASE WHEN name = 'train_router_bias_min' THEN value END) AS router_bias_min, CAST(5.92 AS DOUBLE) AS entropy_minimum, CAST(400.0 AS DOUBLE) AS bias_upper_limit, CAST(-400.0 AS DOUBLE) AS bias_lower_limit FROM \"telemetry_v1\" WHERE service = 'levanter' AND name IN ('train_router_routing_entropy_mean', 'train_router_bias_max', 'train_router_bias_min') AND run_id IN (${run:sqlstring}) AND timestamp_ms >= CAST(EXTRACT(EPOCH FROM {{from}}) * 1000 AS BIGINT) AND timestamp_ms < CAST(EXTRACT(EPOCH FROM {{to}}) * 1000 AS BIGINT) GROUP BY 1 ORDER BY 1"
+                "value": "SELECT date_bin(INTERVAL '${__interval_ms} milliseconds', to_timestamp_millis(timestamp_ms)) AS t, AVG(CASE WHEN name = 'train_router_routing_entropy_mean' THEN value END) AS routing_entropy, MAX(CASE WHEN name = 'train_router_bias_max' THEN value END) AS router_bias_max, MIN(CASE WHEN name = 'train_router_bias_min' THEN value END) AS router_bias_min, MAX(CASE WHEN name = 'train_router_margin_max' THEN value END) AS margin_max, MIN(CASE WHEN name = 'train_router_margin_min' THEN value END) AS margin_min, CAST(5.92 AS DOUBLE) AS entropy_minimum, CAST(400.0 AS DOUBLE) AS bias_upper_limit, CAST(-400.0 AS DOUBLE) AS bias_lower_limit FROM \"telemetry_v1\" WHERE service = 'levanter' AND name IN ('train_router_routing_entropy_mean', 'train_router_bias_max', 'train_router_bias_min', 'train_router_margin_max', 'train_router_margin_min') AND run_id IN (${run:sqlstring}) AND timestamp_ms >= CAST(EXTRACT(EPOCH FROM {{from}}) * 1000 AS BIGINT) AND timestamp_ms < CAST(EXTRACT(EPOCH FROM {{to}}) * 1000 AS BIGINT) GROUP BY 1 ORDER BY 1"
               },
               {
                 "key": "from",
@@ -1930,6 +1979,16 @@
               "type": "number"
             },
             {
+              "selector": "margin_max",
+              "text": "margin max",
+              "type": "number"
+            },
+            {
+              "selector": "margin_min",
+              "text": "margin min",
+              "type": "number"
+            },
+            {
               "selector": "entropy_minimum",
               "text": "5.92 minimum",
               "type": "number"
@@ -1942,6 +2001,104 @@
             {
               "selector": "bias_lower_limit",
               "text": "-400 limit",
+              "type": "number"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": 14,
+      "type": "timeseries",
+      "title": "Parameter norms",
+      "description": "The total parameter norm and the router-bias parameter norm.",
+      "datasource": {
+        "type": "yesoreyeram-infinity-datasource",
+        "uid": "finelog-marin"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 24,
+        "x": 0,
+        "y": 56
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 2,
+            "fillOpacity": 0,
+            "showPoints": "never",
+            "spanNulls": false
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "router bias norm"
+            },
+            "properties": [
+              {
+                "id": "custom.axisPlacement",
+                "value": "right"
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "legend": {
+          "showLegend": true,
+          "displayMode": "list",
+          "placement": "bottom",
+          "calcs": []
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "type": "json",
+          "source": "url",
+          "format": "timeseries",
+          "parser": "backend",
+          "url": "/query",
+          "url_options": {
+            "method": "GET",
+            "params": [
+              {
+                "key": "sql",
+                "value": "SELECT date_bin(INTERVAL '${__interval_ms} milliseconds', to_timestamp_millis(timestamp_ms)) AS t, AVG(CASE WHEN name = 'params_norm_total' THEN value END) AS total_norm, AVG(CASE WHEN name = 'params_norm_stacked_blocks_stacked_mlp_router_bias' THEN value END) AS router_bias_norm FROM \"telemetry_v1\" WHERE service = 'levanter' AND name IN ('params_norm_total', 'params_norm_stacked_blocks_stacked_mlp_router_bias') AND run_id IN (${run:sqlstring}) AND timestamp_ms >= CAST(EXTRACT(EPOCH FROM {{from}}) * 1000 AS BIGINT) AND timestamp_ms < CAST(EXTRACT(EPOCH FROM {{to}}) * 1000 AS BIGINT) GROUP BY 1 ORDER BY 1"
+              },
+              {
+                "key": "from",
+                "value": "${__from}"
+              },
+              {
+                "key": "to",
+                "value": "${__to}"
+              }
+            ]
+          },
+          "columns": [
+            {
+              "selector": "t",
+              "text": "time",
+              "type": "timestamp_epoch"
+            },
+            {
+              "selector": "total_norm",
+              "text": "total norm",
+              "type": "number"
+            },
+            {
+              "selector": "router_bias_norm",
+              "text": "router bias norm",
               "type": "number"
             }
           ]

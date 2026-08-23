@@ -34,11 +34,16 @@ GET /finelog/marin/fleet_health                  main query probe + k8s mirror r
 GET /finelog/marin/alerts/fleet_health           alert rows: server labels + value(0|1)
 GET /finelog/marin/alerts/training_stalls        active jobs + stalled-progress value(0|1)
 GET /finelog/marin/alerts/loss_spikes            active hero runs + loss-spike value(0|1)
+GET /finelog/marin/alerts/training_telemetry     watched hero runs + silent-telemetry value(0|1)
+GET /finelog/marin/alerts/training_optimizer     watched hero runs + optimizer-fault value(0|1)
+GET /finelog/marin/alerts/training_health        watched hero runs + degraded-signal value(0|1)
 GET /finelog/marin/alerts/zephyr_stalls          active pipelines + stalled-progress value(0|1)
 GET /iris/{cluster}/jobs | workers | health      live controller RPCs
 GET /iris/{cluster}/query?sql=                    ad-hoc SELECT (admin/null-auth)
 GET /github/ferries | builds | nightlies          GitHub REST / GraphQL
-GET /wandb/{train-loss,paloma-macro-loss,mfu}      public report runset and sampled history
+GET /wandb/report/{train-loss,paloma-macro-loss,mfu}
+                                                    public report runset and sampled history
+GET /wandb/history?run=&metric=&project=          one run's whole logged history for one metric
 GET /k8s/control_plane | crashloops | pending     CW control-plane state, all clusters
 GET /k8s/termination_candidates | kueue | events | health
                                                     ... one response, `cluster` column
@@ -94,9 +99,14 @@ repos), classifies each (lane, day) cell server-side — health, overdue, and du
 and serves one linked, duration-aware row per lane and UTC day. The internal panel plugin
 groups those rows into the compact trailing-week matrix.
 
-W&B: the bridge reads the public hero-training report anonymously, follows the runset
-pinned in its report spec, and samples train cross-entropy, Paloma macro loss, and MFU
-against cumulative training tokens. Grafana receives flat rows and never needs a W&B key.
+W&B: the bridge reads public W&B anonymously, so Grafana never needs a W&B key. It
+serves two shapes. `/wandb/report/{chart}` follows the runset pinned in the public
+hero-training report spec and samples train cross-entropy, Paloma macro loss, and MFU
+against cumulative training tokens. `/wandb/history` samples one metric across one
+named run, keyed on W&B's own `_step`, which is the Levanter step because Levanter
+logs through `wandb.log(..., step=<training step>)`. Without an explicit `project`
+the bridge searches `RUN_HISTORY_PROJECTS` in order and fails with a 404 when no
+project holds the run.
 
 k8s: the bridge polls the three production CoreWeave clusters' public CKS API servers with plain
 httpx GETs (paginated LISTs, bounded timeouts, one 429 retry) and a single org-wide CW
@@ -167,9 +177,11 @@ is the exception — it returns `reachable=false` so the panel can render the ou
 ```
 src/server.py          the bridge routes (Starlette): finelog SQL, Iris, GitHub, k8s
 src/finelog_source.py  finelog query over its internal IP (LogClient)
+src/hero_runs.py       hero-run enrollment from Iris state and Levanter telemetry
+src/hero_health.py     run-health signal scan and the telemetry/optimizer/health projections
 src/iris_source.py     live controller RPCs: jobs, workers, health, federation peers, ad-hoc query
 src/github_source.py   ferry runs and CI build rollup, precomputed
-src/wandb_source.py    public W&B report runset and token-axis samples
+src/wandb_source.py    public W&B report runset, and whole-run history for one metric
 src/k8s_source.py      CW k8s API reads + the per-cluster fan-out and alert rows
 src/discovery.py       GCE label -> internal IP
 src/config.py          cluster targets, watched components, and bridge settings
@@ -286,15 +298,18 @@ The Token drops and Router health panels show the MoE signals that the hero
 monitor uses. The dashboard uses a 7% drop limit. The router limits are 5.92
 entropy and 400 bias.
 
-One loss panel uses step as its x-axis and keeps the newest sample for a repeated
-step. It reads the selected run without a Grafana time bound. The inner scan
-selects process 0 because Levanter publishes tracker metrics only from that
-process. For a series longer than 10,000 points, the query keeps the minimum and
-maximum loss in each group, plus the first and last points. The wall-clock loss
-panel separates each `execution_uid` and disconnects gaps longer than five
-minutes. Iris forms this identity from the controller-minted `attempt_uid`. Thus,
-a new controller process cannot join loss from a prior process with the same
-numeric task attempt.
+The two loss panels read different stores on purpose. The step-axis panel reads
+W&B through `/wandb/history`, because finelog evicts telemetry segments once
+`telemetry_v1` passes its storage policy and a finelog query only scans locally
+resident segments. A run that outlives that window therefore has no step 0 left in
+finelog, while its W&B run keeps the whole history and spans every restart under
+one id. W&B samples the series and the bridge caches it for a minute, so this
+panel lags the wall-clock panel and ignores the Grafana time range.
+
+The wall-clock loss panel stays on finelog for live detail. It separates each
+`execution_uid` and disconnects gaps longer than five minutes. Iris forms this
+identity from the controller-minted `attempt_uid`. Thus, a new controller process
+cannot join loss from a prior process with the same numeric task attempt.
 
 ## Alerting
 
@@ -307,8 +322,8 @@ redeploy.
 Critical rules notify operators immediately: an unreachable cluster or
 federation peer, a crash-looping watched component, an admission webhook with no ready endpoints, a
 dead production Iris controller, an unhealthy finelog hub or mirror, CoreWeave
-storage above 80 percent of quota, or stalled training or a loss spike on an
-enrolled hero run.
+storage above 80 percent of quota, or stalled training, a loss spike, silent
+telemetry, or an unstable optimizer on an enrolled hero run.
 Warning rules remain in Grafana's home alert list without sending email, Slack,
 or Loom notifications: a degraded component, a GPU pod that stays node-bound and
 nonterminal without finalizers for five minutes after the bridge's two-minute
@@ -330,24 +345,47 @@ window to its floor is what separates a divergence from the single excursion
 skip-step already absorbs. It takes the `notification=hero-run` route as well: a
 hero run diverging unwatched costs more than a false page, which a silence
 answers. Both hero rules share one enrolment query per cache interval.
+Three more rules carry the rest of the hero on-call policy, the checks the
+standalone Pushover monitor applies — see
+[the run-health contract](../../docs/ops/hero-run-health-alerts.md).
+`TrainingTelemetryGone` and `TrainingOptimizerUnstable` page on the same
+`notification=hero-run` route: telemetry silent for ten minutes, labelled
+`telemetry_gone` while Iris still counts the tasks and `run_down` when it no
+longer does, a loss floor a whole unit above its trailing floor that the
+six-sigma band did not catch, a gradient norm above 2, or three skipped steps in
+fifteen minutes. `TrainingRunHealthDegraded` takes the announce-only
+`notification=slack` exception for token drops, router collapse, a throughput or
+MFU floor, a worse evaluation, a stale `iris.task_state` row, and retries.
+
+These three watch a wider enrolment: a run that either the Iris rollup or fresh
+Levanter `phase` telemetry reports. The stall and loss rules enroll from
+`iris.task_state` alone, so a break in that path stops them watching a training
+run with no signal that it happened, which is what `iris_state_stale` reports.
+One `telemetry_v1` scan per cache interval feeds all three, reduced over the
+newest execution process zero reports so a retry cannot mix two attempts; the
+loss-jump check filters its two windows to that execution for the same reason.
+`TrainingProgressStalled` labels a silent run `telemetry_gone` and emits a zero
+rather than firing beside `TrainingTelemetryGone`, so one outage stays one page.
+
 A warning-only RL rule reads fresh `progress_time_seconds` rows
 from `service=marinskyrl` telemetry and waits 30 minutes, a threshold set above the hero
 rule's 15 because generation dominates an RL step and a single rollout phase can
 legitimately run for minutes. It keys on the promoted `run_id` column and the execution
 UID, so concurrent attempts of one run stay separate. Note what this implies: stall
-detection here is **per producer and opt-in**, not a fleet-wide service. The hero rules
-cover Levanter runs that opt in by job name and nothing else — an RL run would not have
-been covered by them even if MarinSkyRL adopted Levanter's entire metric vocabulary,
-because `hero_runs.task_state_query` selects candidates from `iris.task_state` by name
-before any metric is read. A new producer that wants alerting adds a reader.
+detection here is **per producer and opt-in**, not a fleet-wide service. Both hero
+enrolment paths gate on the `hero-` name — `task_state_query` matches `root_job_id LIKE
+'%/hero-%-coord'`, and `phase_enrollment_query` requires `service = 'levanter'` with
+`run_id LIKE 'hero-%'` — so an RL run joins neither, whatever metric vocabulary it
+adopts. A new producer that wants alerting adds a reader.
 A warning-only Zephyr rule reads fresh
 `progress_time_seconds` rows from `service=zephyr` telemetry. It waits 45 minutes after a
 stage start or shard completion, then remains pending for five minutes. The
 execution ID separates concurrent pipelines under one root job. The stuck-pod
 rule groups by node and links the cordon-first
 recovery skill; terminal, unbound, and finalizer-held pods stay dashboard-only.
-The CoreWeave storage-telemetry freshness warning carries the explicit
-`notification=slack` exception, so it announces without launching an ops agent.
+The CoreWeave storage-telemetry freshness warning and `TrainingRunHealthDegraded`
+carry the explicit `notification=slack` exception, so they announce without
+launching an ops agent.
 Other workload-tier signals (gated pods, Kueue backlog, workload crashloops) are
 dashboard panels rather than alert rules because they have expected benign
 causes. `severity=critical` routes to `ops-critical` (email
@@ -671,17 +709,17 @@ Four things about the data will bite you:
   fails to parse. Qualifying or wrapping it is enough for the parser, but panels
   always write `"cluster"`, and a test rejects every other spelling so nobody has
   to remember which positions are safe.
-- **Give every `telemetry_v1` query a prunable scope.** For a time scope, write
-  `timestamp_ms >= CAST(EXTRACT(EPOCH FROM {{from}}) * 1000 AS BIGINT)`. The
-  loss-by-step panel is the only unbounded query. Its process-0 predicate selects
-  the `training-process-zero` projection. The run and metric-name predicates then
-  prune that data. On 2026-08-21, its full retained query for
-  `hero-12d8b6f0-dee637` took 3.785s from a new job and 1.019s on the next
-  request for approximately 2,600 points.
-- **Cost tracks selected history, not returned rows.** The loss query samples
-  after its window functions. This limits the response and Grafana render cost,
-  but it does not lower the Finelog scan cost. Prefer one scan with conditional
-  aggregation to several tidy single-metric queries.
+- **Bound every `telemetry_v1` query, and fold the boundary.** Write
+  `timestamp_ms >= CAST(EXTRACT(EPOCH FROM {{from}}) * 1000 AS BIGINT)`, never
+  `timestamp_ms >= {{from}}`, which cannot prune segments. A test asserts that no
+  panel is exempt. An unbounded scan is both slow and a lie about coverage: on
+  2026-08-21 the full retained `hero-12d8b6f0-dee637` loss series took 3.785s
+  from a new job and still began at step 1050, because eviction had already taken
+  everything before it. Whole-run history belongs to `/wandb/history`.
+- **Cost tracks the selected window, not the returned rows.** Sampling after a
+  window function limits the response and the Grafana render, but it does not
+  lower the finelog scan. Prefer one scan with conditional aggregation to several
+  tidy single-metric queries.
 - **Clusters forward in bursts.** A cluster minutes behind makes the right edge of
   a fleet chart dip. That is why `accelerators.json` carries a freshness panel, and
   why the power stat reduces to the latest sample per GPU rather than a bucketed sum.
