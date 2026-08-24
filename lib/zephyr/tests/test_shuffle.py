@@ -9,18 +9,19 @@ without spinning up a full coordinator.
 
 import itertools
 import os
-from collections import OrderedDict
+import tempfile
 from collections.abc import Iterator
 from unittest.mock import patch
 
 import cloudpickle
 import fsspec
-import polars as pl
+import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 from fsspec.implementations.local import LocalFileSystem
 from iris.env_resources import TaskResources
 from zephyr.external_sort import external_sort_merge
+from zephyr.parquet_scan import datafusion_context, register_object_stores
 from zephyr.runners import _InProcessWorkerContext
 from zephyr.shard_keys import deterministic_hash
 from zephyr.shuffle import (
@@ -30,9 +31,9 @@ from zephyr.shuffle import (
     _SORT_KEY_COL,
     ScatterReader,
     ScatterWriter,
-    _dataframe_to_items,
-    _items_to_dataframe,
+    _items_to_table,
     _Sidecar,
+    _table_to_items,
     _write_scatter,
 )
 from zephyr.worker_context import _worker_ctx_var
@@ -48,11 +49,8 @@ def mock_worker_ctx():
 
 
 def _read_shard(shard: ScatterReader) -> list:
-    frames = shard.get_frames()
-    if not frames:
-        return []
-    combined = pl.concat([f.collect() for f in frames], how="diagonal_relaxed")
-    return list(_dataframe_to_items(combined))
+    with tempfile.TemporaryDirectory(prefix="zephyr-test-sort-") as sort_dir:
+        return list(shard.merge_sorted_chunks(sort_dir))
 
 
 def _key(item):
@@ -111,36 +109,39 @@ def test_scatter_each_shard_gets_correct_items(tmp_path):
 
 def test_scatter_reader_uses_virtual_hosted_coreweave_endpoint(monkeypatch):
     path = "s3://marin-us-east-02a/execution/stage0/shard-0000/scatter/c0000.parquet"
-    calls = []
-    frame = pl.DataFrame(
-        {
-            _PAYLOAD_COL: [cloudpickle.dumps({"k": "a"})],
-            _SHARD_COL: [0],
-            _SORT_KEY_COL: [OrderedDict([("key", b"a"), ("sort_value", None)])],
-        }
-    ).lazy()
+    stores = []
 
-    def scan_parquet(scan_path, *, storage_options):
-        calls.append((scan_path, storage_options))
-        return frame
+    class FakeS3:
+        def __init__(self, **kwargs):
+            stores.append((kwargs, os.environ.get("AWS_VIRTUAL_HOSTED_STYLE_REQUEST")))
+
+    class FakeContext:
+        def __init__(self):
+            self.registrations = []
+
+        def register_object_store(self, scheme, store, host=None):
+            self.registrations.append((scheme, store, host))
 
     monkeypatch.setenv("AWS_ENDPOINT_URL", "http://cwlota.com")
     monkeypatch.delenv("AWS_ENDPOINT_URL_S3", raising=False)
-    monkeypatch.setattr(pl, "scan_parquet", scan_parquet)
+    monkeypatch.setattr("zephyr.parquet_scan.AmazonS3", FakeS3)
 
-    reader = ScatterReader(chunk_paths=[path], target_shard=0, avg_item_bytes=1.0)
-    rows = reader.get_frames()[0].collect().to_dicts()
+    context = FakeContext()
+    register_object_stores(context, [path])
 
-    assert len(rows) == 1
-    assert calls == [
+    assert stores == [
         (
-            path,
             {
-                "aws_endpoint_url": "http://marin-us-east-02a.cwlota.com",
-                "aws_virtual_hosted_style_request": "true",
+                "bucket_name": "marin-us-east-02a",
+                "endpoint": "http://marin-us-east-02a.cwlota.com",
+                "allow_http": True,
             },
+            "true",
         )
     ]
+    assert context.registrations[0][0] == "s3://"
+    assert context.registrations[0][2] == "marin-us-east-02a"
+    assert "AWS_VIRTUAL_HOSTED_STYLE_REQUEST" not in os.environ
 
 
 def test_scatter_roundtrip_sorted_chunks(tmp_path):
@@ -149,8 +150,9 @@ def test_scatter_roundtrip_sorted_chunks(tmp_path):
 
     for shard_idx in range(2):
         shard = ScatterReader.from_sidecars(scatter_paths, shard_idx)
-        for lf in shard.get_frames():
-            chunk = list(_dataframe_to_items(lf.collect()))
+        context = datafusion_context()
+        for frame in shard.get_frames(context):
+            chunk = list(_table_to_items(frame.to_arrow_table()))
             keys = [_key(x) for x in chunk]
             assert keys == sorted(keys), f"chunk for shard {shard_idx} not sorted"
 
@@ -173,8 +175,8 @@ def test_merge_sorted_chunks_basic(tmp_path):
     # Force two chunks by writing twice
     data_path = str(tmp_path / "shard-0000/scatter/")
     writer = ScatterWriter(data_path=data_path, key_fn=_key, source_shard=0)
-    writer.write(_items_to_dataframe(items[:2], _key, None, 1))
-    writer.write(_items_to_dataframe(items[2:], _key, None, 1))
+    writer.write(_items_to_table(items[:2], _key, None, 1))
+    writer.write(_items_to_table(items[2:], _key, None, 1))
     scatter_paths = list(writer.close())
 
     shard = ScatterReader.from_sidecars(scatter_paths, 0)
@@ -193,8 +195,8 @@ def test_merge_sorted_chunks_secondary_sort(tmp_path):
     # Write as two separate chunks
     data_path = str(tmp_path / "shard-0000/scatter/")
     writer = ScatterWriter(data_path=data_path, key_fn=_key, source_shard=0, sort_fn=lambda x: x["ts"])
-    writer.write(_items_to_dataframe([items[0]], _key, lambda x: x["ts"], 1))
-    writer.write(_items_to_dataframe([items[1]], _key, lambda x: x["ts"], 1))
+    writer.write(_items_to_table([items[0]], _key, lambda x: x["ts"], 1))
+    writer.write(_items_to_table([items[1]], _key, lambda x: x["ts"], 1))
     scatter_paths = list(writer.close())
 
     shard = ScatterReader.from_sidecars(scatter_paths, 0)
@@ -207,10 +209,9 @@ def test_merge_sorted_chunks_secondary_sort(tmp_path):
 def test_scatter_sort_fn_null_batch_then_concrete(tmp_path):
     """Flush must handle a batch with all-None sort_values followed by one with ints.
 
-    When sort_fn returns None for every item in one batch, Polars infers Null dtype
+    When sort_fn returns None for every item in one batch, Arrow infers Null dtype
     for the sort_value field of _SORT_KEY_COL.  The next batch with concrete int
-    values produces Int64.  pl.concat in _flush must use vertical_relaxed, or it
-    raises a SchemaError on the struct field type mismatch.
+    values produces Int64. The flush must promote the nested field before sorting.
     """
 
     def sort_fn(x):
@@ -220,9 +221,9 @@ def test_scatter_sort_fn_null_batch_then_concrete(tmp_path):
     writer = ScatterWriter(data_path=data_path, key_fn=_key, source_shard=0, sort_fn=sort_fn)
 
     # All-None sort values → _SORT_KEY_COL.sort_value: Null
-    frame_null = _items_to_dataframe([{"k": "a", "v": 0}, {"k": "a", "v": 1}], _key, sort_fn, 1)
+    frame_null = _items_to_table([{"k": "a", "v": 0}, {"k": "a", "v": 1}], _key, sort_fn, 1)
     # Concrete int sort values → _SORT_KEY_COL.sort_value: Int64
-    frame_concrete = _items_to_dataframe(
+    frame_concrete = _items_to_table(
         [{"k": "a", "v": 2, "priority": 5}, {"k": "a", "v": 3, "priority": 3}], _key, sort_fn, 1
     )
 
@@ -240,9 +241,8 @@ def test_merge_sorted_chunks_cross_shard_null_sort_value(tmp_path):
 
     Source shard 0 writes items where sort_fn returns None for every item, so its
     parquet file stores _SORT_KEY_COL.sort_value as Null dtype.  Source shard 1
-    writes items where sort_fn returns ints, so its file stores Int64.  When the
-    reducer calls merge_sorted_chunks across both files, pl.merge_sorted sees
-    incompatible struct schemas and raises SchemaError.
+    writes items where sort_fn returns ints, so its file stores Int64. The
+    reducer must unify those schemas before DataFusion merges them.
     """
 
     def sort_fn(x):
@@ -250,19 +250,17 @@ def test_merge_sorted_chunks_cross_shard_null_sort_value(tmp_path):
 
     data_path_0 = str(tmp_path / "shard-0000/scatter/")
     writer_0 = ScatterWriter(data_path=data_path_0, key_fn=_key, source_shard=0, sort_fn=sort_fn)
-    writer_0.write(_items_to_dataframe([{"k": "a", "v": 0}, {"k": "a", "v": 1}], _key, sort_fn, 1))
+    writer_0.write(_items_to_table([{"k": "a", "v": 0}, {"k": "a", "v": 1}], _key, sort_fn, 1))
     paths_0 = list(writer_0.close())
 
     data_path_1 = str(tmp_path / "shard-0001/scatter/")
     writer_1 = ScatterWriter(data_path=data_path_1, key_fn=_key, source_shard=1, sort_fn=sort_fn)
     writer_1.write(
-        _items_to_dataframe([{"k": "a", "v": 2, "priority": 5}, {"k": "a", "v": 3, "priority": 3}], _key, sort_fn, 1)
+        _items_to_table([{"k": "a", "v": 2, "priority": 5}, {"k": "a", "v": 3, "priority": 3}], _key, sort_fn, 1)
     )
     paths_1 = list(writer_1.close())
 
     shard = ScatterReader.from_sidecars(paths_0 + paths_1, target_shard=0)
-    # Currently raises SchemaError: struct field sort_value is Null in shard 0's
-    # file but Int64 in shard 1's file; pl.merge_sorted requires identical schemas.
     merged = list(shard.merge_sorted_chunks(external_sort_dir=str(tmp_path / "sort")))
     assert sorted(x["v"] for x in merged) == [0, 1, 2, 3]
 
@@ -279,7 +277,7 @@ def test_scatter_with_combiner(tmp_path):
 
     data_path = str(tmp_path / "shard-0000/scatter/")
     writer = ScatterWriter(data_path=data_path, key_fn=_key, source_shard=0, combiner_fn=sum_combiner)
-    writer.write(_items_to_dataframe(items, _key, None, 1))
+    writer.write(_items_to_table(items, _key, None, 1))
     scatter_paths = list(writer.close())
 
     shard = ScatterReader.from_sidecars(scatter_paths, 0)
@@ -295,18 +293,18 @@ def test_merge_sorted_chunks_external_trigger(tmp_path):
     # Write many small chunks
     writer = ScatterWriter(data_path=data_path, key_fn=_key, source_shard=0)
     for i in range(10):
-        writer.write(_items_to_dataframe([items[i]], _key, None, 1))
+        writer.write(_items_to_table([items[i]], _key, None, 1))
     scatter_paths = list(writer.close())
 
     shard = ScatterReader.from_sidecars(scatter_paths, 0)
 
-    # Force external sort by mocking a tiny memory limit
+    # Force external sort with a payload estimate above the merge budget.
     external_dir = tmp_path / "sort_work"
     external_dir.mkdir()
+    shard.shard_payload_bytes = 1_000_000
 
     with patch("iris.env_resources.TaskResources.from_environment") as mock_res:
-        # 1 byte memory limit will trigger external sort
-        mock_res.return_value = TaskResources(memory_bytes=1, cpu_cores=1, gpu_count=0, tpu_count=0)
+        mock_res.return_value = TaskResources(memory_bytes=1_000_000, cpu_cores=1, gpu_count=0, tpu_count=0)
         merged = list(shard.merge_sorted_chunks(external_sort_dir=str(external_dir)))
 
     assert len(merged) == 10
@@ -396,16 +394,20 @@ def test_scatter_byte_budget_preserves_all_items(tmp_path):
 def test_scatter_bounds_parquet_row_groups(tmp_path):
     num_targets = 1024
     data_path = f"{tmp_path}/shard-0000/scatter/"
-    frame = pl.DataFrame(
+    frame = pa.table(
         {
-            _PAYLOAD_COL: pl.Series(
+            _PAYLOAD_COL: pa.array(
                 [cloudpickle.dumps({"k": target}) for target in range(num_targets)],
-                dtype=pl.Binary,
+                type=pa.binary(),
             ),
-            _SHARD_COL: pl.Series(range(num_targets), dtype=pl.Int32),
-            _SORT_KEY_COL: [
-                OrderedDict([("key", target.to_bytes(4, "big")), ("sort_value", None)]) for target in range(num_targets)
-            ],
+            _SHARD_COL: pa.array(range(num_targets), type=pa.int32()),
+            _SORT_KEY_COL: pa.StructArray.from_arrays(
+                [
+                    pa.array([target.to_bytes(4, "big") for target in range(num_targets)], type=pa.binary()),
+                    pa.nulls(num_targets),
+                ],
+                names=["key", "sort_value"],
+            ),
         }
     )
     writer = ScatterWriter(data_path=data_path, key_fn=_key, source_shard=0)
@@ -422,8 +424,8 @@ def test_scatter_bounds_parquet_row_groups(tmp_path):
 def test_scatter_auto_flush_uses_task_memory_budget(tmp_path):
     """A multiplexed shard flushes against its task budget, not the worker pod limit."""
     items = [{"k": 0, "v": i} for i in range(100)]
-    frame = _items_to_dataframe(items, _key, None, 1)
-    task_memory_bytes = int(frame.estimated_size()) * 3
+    frame = _items_to_table(items, _key, None, 1)
+    task_memory_bytes = int(frame.nbytes) * 3
     ctx = _InProcessWorkerContext(
         chunk_prefix="test",
         execution_id="test",
@@ -456,18 +458,23 @@ def test_scatter_auto_flush_uses_task_memory_budget(tmp_path):
 # ---------------------------------------------------------------------------
 
 
-def _make_sorted_frame(values: list[int]) -> pl.LazyFrame:
-    """Build a sorted LazyFrame by _SORT_KEY_COL for use in external sort tests."""
-    return pl.DataFrame(
+def _make_sorted_frame(context, values: list[int]):
+    """Build a DataFusion frame from values already ordered by the sort key."""
+    table = pa.table(
         {
-            _PAYLOAD_COL: pl.Series([cloudpickle.dumps({"v": v}) for v in values], dtype=pl.Binary),
-            _SORT_KEY_COL: [OrderedDict([("key", v), ("sort_value", None)]) for v in values],
+            _PAYLOAD_COL: pa.array([cloudpickle.dumps({"v": v}) for v in values], type=pa.binary()),
+            _SORT_KEY_COL: pa.StructArray.from_arrays(
+                [pa.array(values, type=pa.int64()), pa.nulls(len(values))],
+                names=["key", "sort_value"],
+            ),
         }
-    ).lazy()
+    )
+    return context.from_arrow(table)
 
 
 def _external_sort_items(
-    batches: Iterator[pl.LazyFrame],
+    context,
+    batches: Iterator,
     *,
     sort_key: str,
     external_sort_dir: str,
@@ -476,19 +483,26 @@ def _external_sort_items(
     shard: int,
 ) -> list:
     merged = external_sort_merge(
-        batches,
+        context,
+        list(batches),
         sort_key=sort_key,
         external_sort_dir=external_sort_dir,
         fan_in=fan_in,
         max_merge_fan_in=max_merge_fan_in,
         shard=shard,
     )
-    return list(itertools.chain.from_iterable(map(_dataframe_to_items, merged)))
+    return list(itertools.chain.from_iterable(map(_table_to_items, merged)))
 
 
 def test_external_sort_merge_streaming(tmp_path):
-    frames = [_make_sorted_frame([1, 4, 7]), _make_sorted_frame([2, 5, 8]), _make_sorted_frame([3, 6, 9])]
+    context = datafusion_context()
+    frames = [
+        _make_sorted_frame(context, [1, 4, 7]),
+        _make_sorted_frame(context, [2, 5, 8]),
+        _make_sorted_frame(context, [3, 6, 9]),
+    ]
     rows = _external_sort_items(
+        context,
         frames,
         sort_key=_SORT_KEY_COL,
         external_sort_dir=str(tmp_path),
@@ -500,8 +514,10 @@ def test_external_sort_merge_streaming(tmp_path):
 
 
 def test_external_sort_merge_single_batch(tmp_path):
-    frames = [_make_sorted_frame([i]) for i in range(10)]
+    context = datafusion_context()
+    frames = [_make_sorted_frame(context, [i]) for i in range(10)]
     rows = _external_sort_items(
+        context,
         frames,
         sort_key=_SORT_KEY_COL,
         external_sort_dir=str(tmp_path),
@@ -514,9 +530,11 @@ def test_external_sort_merge_single_batch(tmp_path):
 
 def test_external_sort_merge_cleans_up(tmp_path):
     fan_in = 4
-    frames = [_make_sorted_frame([i]) for i in range(fan_in + 1)]
+    context = datafusion_context()
+    frames = [_make_sorted_frame(context, [i]) for i in range(fan_in + 1)]
     list(
         external_sort_merge(
+            context,
             frames,
             sort_key=_SORT_KEY_COL,
             external_sort_dir=str(tmp_path),
@@ -529,8 +547,10 @@ def test_external_sort_merge_cleans_up(tmp_path):
 
 
 def test_external_sort_merge_limits_later_pass_fan_in(tmp_path):
-    frames = [_make_sorted_frame([value]) for value in range(20)]
+    context = datafusion_context()
+    frames = [_make_sorted_frame(context, [value]) for value in range(20)]
     rows = _external_sort_items(
+        context,
         frames,
         sort_key=_SORT_KEY_COL,
         external_sort_dir=str(tmp_path),
@@ -565,7 +585,7 @@ def test_external_sort_merge_across_source_shards(tmp_path):
         data_path = f"{tmp_path}/shard-{shard_idx:04d}/scatter/"
         paths.append(data_path)
         writer = ScatterWriter(data_path=data_path, key_fn=_key, source_shard=shard_idx)
-        writer.write(_items_to_dataframe(items, _key, None, 1))
+        writer.write(_items_to_table(items, _key, None, 1))
         writer.close()
 
     shard = ScatterReader.from_sidecars(paths, target_shard=0)
@@ -574,8 +594,10 @@ def test_external_sort_merge_across_source_shards(tmp_path):
     external_dir = tmp_path / "sort_work"
     external_dir.mkdir()
 
+    context = datafusion_context()
     rows = _external_sort_items(
-        shard.get_frames(),
+        context,
+        shard.get_frames(context),
         sort_key=_SORT_KEY_COL,
         external_sort_dir=str(external_dir),
         fan_in=4,
@@ -610,7 +632,7 @@ def test_sidecar_reads_build_one_client(tmp_path):
     for shard_idx in range(8):
         data_path = f"{tmp_path}/shard-{shard_idx:04d}/scatter/"
         writer = ScatterWriter(data_path=data_path, key_fn=_key, source_shard=shard_idx)
-        writer.write(_items_to_dataframe([{"k": shard_idx}], _key, None, 1))
+        writer.write(_items_to_table([{"k": shard_idx}], _key, None, 1))
         writer.close()
         paths.append(f"counting://{data_path}")
 

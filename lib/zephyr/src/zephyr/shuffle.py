@@ -10,21 +10,18 @@ shards' data sorted by ``(_SHARD_COL, _SORT_KEY_COL)``.  A msgpack sidecar
 ``avg_item_bytes`` estimate, and exact per-target-shard payload bytes
 (``shard_bytes``) used by reducers to size the external-sort decision.
 
-On the read side, each reducer scans only its target shard via
-``pl.scan_parquet(path).filter(pl.col(_SHARD_COL) == target).drop(_SHARD_COL)``.
-Polars predicate pushdown with row-group statistics skips non-matching row
-groups via byte-range GETs, so each reducer reads roughly 1/N of each file.
-The resulting LazyFrames are merged via ``external_sort_merge``: a fully
-streaming multi-pass merge that writes runs with ``sink_parquet`` and keeps
-every merge below ``_EXTERNAL_SORT_MAX_MERGE_FAN_IN`` inputs.
+On the read side, each reducer uses DataFusion predicate pushdown to scan only
+its target shard. Row-group statistics skip non-matching groups via byte-range
+GETs, so each reducer reads roughly 1/N of each file. DataFusion preserves the
+declared file ordering and performs the global k-way merge. Large merges use a
+bounded multi-pass merge with local Parquet runs.
 
-Write-side memory is bounded by buffer estimated size: when the sum of
-``DataFrame.estimated_size()`` across buffered frames exceeds
-``_SCATTER_FLUSH_THRESHOLD * _ESTIMATED_SIZE_CORRECTION_FACTOR`` of available
-task memory, all buffers are flushed together into one combined file.
+Write-side memory is bounded by buffer size: when the sum of Arrow table
+buffers exceeds ``_SCATTER_FLUSH_MEMORY_FRACTION`` of available task memory,
+all buffers are flushed together into one combined file.
 
 Routing columns (``__zephyr_shard__``, ``__zephyr_sort_key__``) are added
-in ``_items_to_dataframe``; ``__zephyr_shard__`` is stripped on read,
+in ``_items_to_table``; ``__zephyr_shard__`` is stripped on read,
 ``__zephyr_sort_key__`` is consumed by the merge and stripped after.
 """
 
@@ -33,22 +30,29 @@ import gc
 import io
 import logging
 import math
+import os
+import tempfile
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Iterator
+from contextlib import ExitStack
 from dataclasses import dataclass
 from typing import Any, ClassVar, Protocol
+from urllib.parse import urlparse
 
 import cloudpickle
 import humanfriendly
 import msgspec
-import polars as pl
+import pyarrow as pa
+import pyarrow.compute as pc
+import pyarrow.parquet as pq
+from datafusion import DataFrame, SessionContext, col, lit
 from iris.env_resources import TaskResources
 from rigging.filesystem.factory import open_url, url_to_fs
 from rigging.filesystem.storage_path import StoragePath
 from rigging.timing import RateLimiter, log_time
 
-from zephyr.external_sort import external_sort_merge
-from zephyr.parquet_scan import scan_parquet
+from zephyr.external_sort import external_sort_merge, merged_frame
+from zephyr.parquet_scan import datafusion_context, register_object_stores, scan_parquet
 from zephyr.shard_keys import encode_key, hash_encoded_key
 from zephyr.worker_context import _worker_ctx_var
 from zephyr.writers import ensure_parent_dir
@@ -97,42 +101,32 @@ _SIDECAR_READ_CONCURRENCY = 8
 # Fraction of available memory available for merging.
 _SCATTER_READ_MEMORY_FRACTION = 0.4
 
-# Memory overhead multiple per row in Polars DataFrame.
-_SCATTER_READ_POLARS_ROW_OVERHEAD = 2
-# Memory overhead multiple per row in the Python iterator when the reducer is not Polars-based.
+# Memory overhead multiple per row in the DataFusion/Arrow representation.
+_SCATTER_READ_DATAFUSION_ROW_OVERHEAD = 2
+# Memory overhead multiple per row in the deserialized Python iterator.
 _SCATTER_READ_PYTHON_ROW_OVERHEAD = 2
 
 _PROGRESS_LOG_INTERVAL_SECONDS = 60.0
-# Polars streaming chunk size, important to avoid excessive memory usage during merge.
-_POLARS_STREAMING_CHUNK_SIZE = 10000
-# Maximum run files that Polars merges at one time during an external sort.
+# Maximum run files that DataFusion merges at one time during an external sort.
 _EXTERNAL_SORT_MAX_MERGE_FAN_IN = 32
 # Bound Parquet footer size when a shuffle has thousands of target shards. One
 # row group per target gives ideal predicate pruning, but makes every reducer
 # read multi-megabyte footers from every mapper chunk before it can read data.
 _SCATTER_MAX_ROW_GROUPS_PER_CHUNK = 512
 
-# Helper column names injected by _items_to_dataframe and stripped before
-# writing to disk.  Both are internal implementation details; user schemas must
-# not collide with these names.
+# Internal routing columns injected by _items_to_table.
 _SHARD_COL = "__zephyr_shard__"
 _SORT_KEY_COL = "__zephyr_sort_key__"
 # A cloudpickle-serialized Python object representing the item
 _PAYLOAD_COL = "__payload__"
-# Temporary flat columns folded into the _SORT_KEY_COL struct during
-# _items_to_dataframe; never present in written chunks.
-_KEY_TMP_COL = "__zephyr_key_tmp__"
-_SORT_VALUE_TMP_COL = "__zephyr_sort_value_tmp__"
+_PAYLOAD_BYTES_COL = "payload_bytes"
+_PAYLOAD_BYTES_SUM_COL = f"{_PAYLOAD_BYTES_COL}_sum"
 
-# Python items consumed before creating a DataFrame.
-_DATAFRAME_ROW_COUNT = 1000
-# Flush all scatter buffers when the buffer's estimated size exceeds this fraction of task memory.
-_SCATTER_FLUSH_THRESHOLD = 0.20
-# Empirically measured ratio of DataFrame.estimated_size() to actual per-shard process RSS growth,
-# across three datasets (nemotron: 0.54-0.60, skewed: 0.59-0.66, FineWeb-Edu: 0.66-0.70).
-# Applied to _SCATTER_FLUSH_THRESHOLD so the effective trigger is 12% of task memory. The 2.27x
-# flush peak was measured during the 2026-08-02 fuzzy-dedup incident: https://echo.oa.dev/wiki/68.
-_ESTIMATED_SIZE_CORRECTION_FACTOR = 0.60
+# Python items consumed before creating an Arrow table.
+_TABLE_ROW_COUNT = 1000
+# Preserve the prior 12% effective flush point. A scatter flush has reached
+# 2.27x the buffered size at peak RSS: https://echo.oa.dev/wiki/68.
+_SCATTER_FLUSH_MEMORY_FRACTION = 0.12
 # Threshold for triggering a gc.collect() after a flush.
 _GC_FLUSH_SIZE_THRESHOLD_BYTES = 8 * 1024 * 1024
 
@@ -149,65 +143,54 @@ def _task_memory_bytes() -> int:
     return memory_bytes
 
 
-def _dataframe_to_items(df: pl.DataFrame) -> Iterator[Any]:
-    """Yield Python items from a DataFrame, stripping routing columns and deserializing payloads."""
-    for p in df[_PAYLOAD_COL].to_list():
-        yield cloudpickle.loads(p)
+def _table_to_items(table: pa.Table | pa.RecordBatch) -> Iterator[Any]:
+    """Yield deserialized Python items from an Arrow table or record batch."""
+    for payload in table[_PAYLOAD_COL].to_pylist():
+        yield cloudpickle.loads(payload)
 
 
-def _columns_to_dataframe(
+def _columns_to_table(
     payloads: list[bytes],
     shards: list[int],
     key_bytes: list[bytes],
     sort_values: list[Any],
-) -> pl.DataFrame:
-    """Build the scatter DataFrame from pre-computed flat columns.
+) -> pa.Table:
+    """Build a scatter Arrow table from pre-computed flat columns.
 
-    The sort-key struct is folded from two flat columns rather than per-row
-    Python dicts: series construction from homogeneous lists is the native
-    fast path, and ``pl.struct`` over existing columns is cheap. Field order
-    (key first) drives the (key, sort_value) sort order.
+    Field order in the sort-key struct (key first) drives the
+    ``(key, sort_value)`` ordering used by DataFusion.
 
     ``key_bytes`` must be pre-encoded via :func:`~zephyr.shard_keys.encode_key` so that
-    ``_KEY_TMP_COL`` is always ``Binary`` — preventing struct schema mismatches
+    the key field is always ``Binary`` — preventing struct schema mismatches
     when different mapper shards produce keys of different Python types.
     """
     try:
-        return pl.DataFrame(
-            {
-                _PAYLOAD_COL: pl.Series(payloads, dtype=pl.Binary),
-                _SHARD_COL: pl.Series(shards, dtype=pl.Int32),
-                _KEY_TMP_COL: pl.Series(key_bytes, dtype=pl.Binary),
-                _SORT_VALUE_TMP_COL: sort_values,
-            }
-        ).select(
-            _PAYLOAD_COL,
-            _SHARD_COL,
-            pl.struct(
-                pl.col(_KEY_TMP_COL).alias("key"),
-                pl.col(_SORT_VALUE_TMP_COL).alias("sort_value"),
-            ).alias(_SORT_KEY_COL),
+        sort_key = pa.StructArray.from_arrays(
+            [pa.array(key_bytes, type=pa.binary()), pa.array(sort_values)],
+            names=["key", "sort_value"],
         )
-    except (TypeError, pl.exceptions.InvalidOperationError) as err:
-        # Non-serializable sort_values surface as TypeError from Series construction
-        # or InvalidOperationError ("nested objects are not allowed") when the
-        # sort_value column lands as Object dtype and pl.struct rejects it.
+        return pa.table(
+            {
+                _PAYLOAD_COL: pa.array(payloads, type=pa.binary()),
+                _SHARD_COL: pa.array(shards, type=pa.int32()),
+                _SORT_KEY_COL: sort_key,
+            }
+        )
+    except (TypeError, pa.ArrowInvalid, pa.ArrowNotImplementedError, pa.ArrowTypeError) as err:
         raise ValueError("sort_fn must return an Arrow-serializable object.") from err
 
 
-def _items_to_dataframe(
+def _items_to_table(
     items: list[Any],
     key_fn: Callable,
     sort_fn: Callable | None,
     num_output_shards: int,
-) -> pl.DataFrame:
-    """Convert a list of Python items to a DataFrame with routing columns.
+) -> pa.Table:
+    """Convert Python items to an Arrow table with routing columns.
 
     Cloudpickle-serializes items into ``_PAYLOAD_COL`` and adds ``_SHARD_COL``
     (int32 target shard index) and ``_SORT_KEY_COL``. This is the adapter
-    between Python-item pipelines and the DataFrame-based
-    :class:`ScatterWriter`; DataFrame-native pipelines can feed the writer
-    directly.
+    between Python-item pipelines and the Arrow-based :class:`ScatterWriter`.
 
     ``num_output_shards=0`` means the caller assigns ``_SHARD_COL`` itself (the
     combiner path in :meth:`ScatterWriter._flush`, whose rows are already
@@ -228,7 +211,7 @@ def _items_to_dataframe(
         key_bytes.append(kb)
         sort_values.append(sort_fn(item) if sort_fn is not None else None)
     payloads = [cloudpickle.dumps(item) for item in items]
-    return _columns_to_dataframe(payloads, shards, key_bytes, sort_values)
+    return _columns_to_table(payloads, shards, key_bytes, sort_values)
 
 
 class _SidecarFilesystem(Protocol):
@@ -315,26 +298,14 @@ class _Sidecar:
         return [s for s in ordered if s is not None]
 
 
-def _unify_frame_schemas(frames: list[pl.LazyFrame]) -> list[pl.LazyFrame]:
-    """Cast frames to a common supertype schema so pl.merge_sorted doesn't fail.
-
-    Different source shards may write the same column with different dtypes when
-    Polars infers from Python values — most commonly a sort_value field that is
-    Null on an all-None batch from one shard and Int64 from another.  This also
-    handles arbitrary user-column dtype drift when DataFrames are written directly.
-
-    collect_schema() reads only parquet file-footer metadata (no row data), so the
-    limit(0) concat derives the supertype schema without any further I/O and casting
-    is applied as a lazy expression.
-    """
-    if len(frames) <= 1:
-        return frames
-    with concurrent.futures.ThreadPoolExecutor(max_workers=_SIDECAR_READ_CONCURRENCY) as pool:
-        schemas = list(pool.map(pl.LazyFrame.collect_schema, frames))
-    if all(s == schemas[0] for s in schemas[1:]):
-        return frames
-    unified = pl.concat([f.limit(0) for f in frames], how="diagonal_relaxed").collect_schema()
-    return [f.cast(dict(unified)) for f in frames]
+def _local_spill_directory(external_sort_dir: str, stack: ExitStack) -> str:
+    """Return a local directory suitable for DataFusion spill files."""
+    parsed = urlparse(external_sort_dir)
+    if parsed.scheme in ("", "file"):
+        path = parsed.path if parsed.scheme == "file" else external_sort_dir
+        os.makedirs(path, exist_ok=True)
+        return path
+    return stack.enter_context(tempfile.TemporaryDirectory(prefix="zephyr-datafusion-sort-"))
 
 
 # ---------------------------------------------------------------------------
@@ -406,12 +377,33 @@ class ScatterReader:
             shard_payload_bytes=shard_payload_bytes,
         )
 
-    def get_frames(self) -> list[pl.LazyFrame]:
-        frames = [
-            scan_parquet(path).filter(pl.col(_SHARD_COL) == self._target_shard).drop(_SHARD_COL)
-            for path in self._chunk_paths
-        ]
-        return _unify_frame_schemas(frames)
+    def get_frames(self, context: SessionContext) -> list[DataFrame]:
+        """Build ordered DataFusion scans for this reducer's target shard."""
+        paths = list(self._chunk_paths)
+        if not paths:
+            return []
+
+        register_object_stores(context, paths)
+
+        def scans(schema: pa.Schema | None = None) -> list[DataFrame]:
+            def scan(path: str) -> DataFrame:
+                return scan_parquet(
+                    context,
+                    path,
+                    schema=schema,
+                    sorted_by=(_SHARD_COL, _SORT_KEY_COL),
+                )
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=_SIDECAR_READ_CONCURRENCY) as pool:
+                return list(pool.map(scan, paths))
+
+        frames = scans()
+        schemas = [frame.schema() for frame in frames]
+        if not all(schema.equals(schemas[0]) for schema in schemas[1:]):
+            unified = pa.unify_schemas(schemas, promote_options="permissive")
+            frames = scans(unified)
+
+        return [frame.filter(col(_SHARD_COL) == lit(self._target_shard)).drop(_SHARD_COL) for frame in frames]
 
     @property
     def total_chunks(self) -> int:
@@ -430,56 +422,51 @@ class ScatterReader:
             Deserialized Python items in merged sort order.
         """
 
-        with pl.Config() as polars_config:
-            polars_config.set_streaming_chunk_size(_POLARS_STREAMING_CHUNK_SIZE)
+        if self.total_chunks == 0:
+            return
 
-            if self.total_chunks == 0:
-                return
+        estimated_merge_memory_bytes = self.shard_payload_bytes
+        overhead = _SCATTER_READ_DATAFUSION_ROW_OVERHEAD * _SCATTER_READ_PYTHON_ROW_OVERHEAD
+        memory_bytes = _task_memory_bytes()
+        merge_memory_bytes = int(memory_bytes * _SCATTER_READ_MEMORY_FRACTION)
 
-            # Upper bound on merge memory: the target shard's entire data
-            # resident at once (the streaming merge holds strictly less in
-            # flight), using the exact per-shard payload bytes recorded in the
-            # sidecars — no row-count estimation.
-            estimated_merge_memory_bytes = self.shard_payload_bytes
-            # Overhead per row in the Polars DataFrame plus the deserialized Python object.
-            # Future Polars-only processing would remove the Python overhead.
-            overhead = _SCATTER_READ_POLARS_ROW_OVERHEAD * _SCATTER_READ_PYTHON_ROW_OVERHEAD
-            memory_bytes = _task_memory_bytes()
+        with ExitStack() as stack:
+            spill_dir = _local_spill_directory(external_sort_dir, stack)
+            context = datafusion_context(memory_limit_bytes=merge_memory_bytes, spill_dir=spill_dir)
+            frames = self.get_frames(context)
 
-            if estimated_merge_memory_bytes * overhead > memory_bytes * _SCATTER_READ_MEMORY_FRACTION:
+            if estimated_merge_memory_bytes * overhead > merge_memory_bytes:
                 fan_in = math.ceil(math.sqrt(self.total_chunks))
-
                 logger.info(
                     "[shard %d] Merging %d chunks via external sort "
                     "(%s memory needed > %s memory available); fan_in=%d",
                     self._target_shard,
                     self.total_chunks,
                     humanfriendly.format_size(estimated_merge_memory_bytes * overhead, binary=True),
-                    humanfriendly.format_size(memory_bytes * _SCATTER_READ_MEMORY_FRACTION, binary=True),
+                    humanfriendly.format_size(merge_memory_bytes, binary=True),
                     fan_in,
                 )
-
                 batches = external_sort_merge(
-                    input_frames=self.get_frames(),
+                    context=context,
+                    input_frames=frames,
                     sort_key=_SORT_KEY_COL,
-                    external_sort_dir=external_sort_dir,
+                    external_sort_dir=spill_dir,
                     fan_in=fan_in,
                     max_merge_fan_in=_EXTERNAL_SORT_MAX_MERGE_FAN_IN,
                     shard=self._target_shard,
                 )
-
             else:
                 logger.info(
                     "[shard %d] Merging %d chunks in memory (%s memory needed < %s memory available)",
                     self._target_shard,
                     self.total_chunks,
                     humanfriendly.format_size(estimated_merge_memory_bytes * overhead, binary=True),
-                    humanfriendly.format_size(memory_bytes * _SCATTER_READ_MEMORY_FRACTION, binary=True),
+                    humanfriendly.format_size(merge_memory_bytes, binary=True),
                 )
-                batches = pl.merge_sorted(self.get_frames(), key=_SORT_KEY_COL).collect_batches()
+                batches = (batch.to_pyarrow() for batch in merged_frame(frames, _SORT_KEY_COL).execute_stream())
 
             for batch in batches:
-                yield from _dataframe_to_items(batch)
+                yield from _table_to_items(batch)
 
 
 # ---------------------------------------------------------------------------
@@ -500,21 +487,11 @@ def _apply_combiner(buffer: list, key_fn: Callable, combiner_fn: Callable) -> li
 
 
 class ScatterWriter:
-    """Writes scatter chunk files as zstd-compressed Parquet, one combined file per flush.
+    """Write sorted, multiplexed scatter chunks and their reducer sidecar.
 
-    Accepts routing-column DataFrames (see ``_items_to_dataframe`` for the
-    Python-items adapter) and buffers them as a frame list — appends are free,
-    and the frames are combined with one concat per flush. Buffering frames
-    keeps the interface ready for DataFrame/RecordBatch-native pipelines.
-
-    Each flush writes a single ``c{chunk:04d}.parquet`` file sorted by
-    ``[_SHARD_COL, _SORT_KEY_COL]`` with bounded, target-local row groups so
-    Polars predicate pushdown skips most unrelated data without creating
-    unbounded Parquet footers.
-
-    Flushing is estimated-size-based: when the sum of ``DataFrame.estimated_size()``
-    across buffered frames exceeds ``_SCATTER_FLUSH_THRESHOLD * _ESTIMATED_SIZE_CORRECTION_FACTOR``
-    of available task memory, all buffered frames are flushed together into one combined file.
+    Input tables contain payload, target-shard, and sort-key columns. The writer
+    buffers them against the shard task's memory budget and writes target-local
+    Parquet row groups for reducer predicate pushdown.
     """
 
     def __init__(
@@ -532,16 +509,10 @@ class ScatterWriter:
         self._source_shard = source_shard
         self._combiner_fn = combiner_fn
         self._memory_available_bytes = _task_memory_bytes()
-        # estimated_size() measures only the buffer columns, not process overhead (Python runtime,
-        # Arrow allocator, Parquet scan). The correction factor maps estimated_size to estimated RSS.
-        self._flush_threshold_bytes = int(
-            self._memory_available_bytes * _SCATTER_FLUSH_THRESHOLD * _ESTIMATED_SIZE_CORRECTION_FACTOR
-        )
+        self._flush_threshold_bytes = int(self._memory_available_bytes * _SCATTER_FLUSH_MEMORY_FRACTION)
 
-        # Buffered DataFrames, combined into one file per flush. Buffering
-        # frames (not Python items) keeps the writer format-agnostic: a future
-        # RecordBatch/DataFrame-native pipeline can feed frames directly.
-        self._frames: list[pl.DataFrame] = []
+        # Buffered Arrow tables, combined into one file per flush.
+        self._tables: list[pa.Table] = []
         self._chunk_paths: list[str] = []
         # Payload bytes written per target shard, recorded in the sidecar so
         # reducers know their shard's exact data size for the external-sort
@@ -553,7 +524,7 @@ class ScatterWriter:
         self._n_chunks_written = 0
         # Throttles the per-flush progress log so high-fanout workloads don't log too often
         self._progress_log_limiter = RateLimiter(interval_seconds=_PROGRESS_LOG_INTERVAL_SECONDS)
-        # Running estimated_size() total of unflushed frames; reset to 0 on flush.
+        # Running Arrow buffer-size total of unflushed tables; reset to 0 on flush.
         self._buffer_estimated_bytes: int = 0
 
         ensure_parent_dir(self._data_path)
@@ -561,46 +532,70 @@ class ScatterWriter:
 
     def _flush(self) -> None:
         """Flush the accumulated buffer into one combined Parquet file sorted by [_SHARD_COL, _SORT_KEY_COL]."""
-        if not self._frames:
+        if not self._tables:
             return
 
-        buffer = pl.concat(self._frames, how="vertical_relaxed", rechunk=False)
-        self._frames = []
+        buffer = pa.concat_tables(self._tables, promote_options="permissive")
+        self._tables = []
         self._buffer_estimated_bytes = 0
 
         if self._combiner_fn is not None:
-            frames: list[pl.DataFrame] = []
-            for (shard_val,), group in buffer.partition_by(_SHARD_COL, as_dict=True).items():
-                rows = list(_dataframe_to_items(group))
+            by_shard: defaultdict[int, list[Any]] = defaultdict(list)
+            for shard_val, payload in zip(
+                buffer[_SHARD_COL].to_pylist(),
+                buffer[_PAYLOAD_COL].to_pylist(),
+                strict=True,
+            ):
+                by_shard[int(shard_val)].append(cloudpickle.loads(payload))
+
+            tables: list[pa.Table] = []
+            for shard_val, rows in by_shard.items():
                 rows = _apply_combiner(rows, self._key_fn, self._combiner_fn)
                 if not rows:
                     continue
-                df = _items_to_dataframe(rows, self._key_fn, self._sort_fn, num_output_shards=0)
-                frames.append(df.with_columns(pl.lit(shard_val, dtype=pl.Int32).alias(_SHARD_COL)))
-            if not frames:
+                table = _items_to_table(rows, self._key_fn, self._sort_fn, num_output_shards=0)
+                shard_index = table.schema.get_field_index(_SHARD_COL)
+                table = table.set_column(
+                    shard_index,
+                    _SHARD_COL,
+                    pa.array([shard_val] * len(table), type=pa.int32()),
+                )
+                tables.append(table)
+            if not tables:
                 return
-            buffer = pl.concat(frames, how="vertical_relaxed", rechunk=True)
+            buffer = pa.concat_tables(tables, promote_options="permissive")
 
-        buffer_sorted = buffer.sort([_SHARD_COL, _SORT_KEY_COL])
+        sort_context = datafusion_context(memory_limit_bytes=self._memory_available_bytes)
+        buffer_sorted = sort_context.from_arrow(buffer).sort(_SHARD_COL, _SORT_KEY_COL).to_arrow_table()
         del buffer
 
-        flushed_bytes = int(buffer_sorted.estimated_size())
+        flushed_bytes = int(buffer_sorted.nbytes)
         self._total_bytes_written += flushed_bytes
         self._total_rows_written += len(buffer_sorted)
-        shard_sizes = buffer_sorted.group_by(_SHARD_COL).agg(pl.col(_PAYLOAD_COL).bin.size().sum().alias("bytes"))
-        for shard_val, nbytes in shard_sizes.iter_rows():
-            self._shard_bytes[shard_val] += int(nbytes)
+        shard_sizes = (
+            pa.table(
+                {
+                    _SHARD_COL: buffer_sorted[_SHARD_COL],
+                    _PAYLOAD_BYTES_COL: pc.binary_length(buffer_sorted[_PAYLOAD_COL]),
+                }
+            )
+            .group_by(_SHARD_COL, use_threads=False)
+            .aggregate([(_PAYLOAD_BYTES_COL, "sum")])
+        )
+        for row in shard_sizes.to_pylist():
+            self._shard_bytes[int(row[_SHARD_COL])] += int(row[_PAYLOAD_BYTES_SUM_COL])
 
-        # Keep target shards local to as few row groups as practical so Polars
+        # Keep target shards local to as few row groups as practical so DataFusion
         # predicate pushdown can skip unrelated data. Cap the group count because
         # every reducer must read every chunk footer before applying that filter.
-        num_targets = buffer_sorted[_SHARD_COL].n_unique()
+        num_targets = int(pc.count_distinct(buffer_sorted[_SHARD_COL]).as_py())
         num_row_groups = min(num_targets, _SCATTER_MAX_ROW_GROUPS_PER_CHUNK)
         row_group_size = max(1, math.ceil(len(buffer_sorted) / num_row_groups))
         chunk_path = f"{self._data_path}c{self._n_chunks_written:04d}.parquet"
-        # Ideally we'd call write_parquet directly with the GCS path, but it occationally fails with a generic error.
+        # Buffer through fsspec because direct native GCS writes have occasionally
+        # failed with an uninformative Arrow error.
         buf = io.BytesIO()
-        buffer_sorted.write_parquet(buf, compression="zstd", row_group_size=row_group_size)
+        pq.write_table(buffer_sorted, buf, compression="zstd", row_group_size=row_group_size)
         with open_url(chunk_path, "wb") as f:
             f.write(buf.getvalue())
 
@@ -620,17 +615,17 @@ class ScatterWriter:
         if flushed_bytes >= _GC_FLUSH_SIZE_THRESHOLD_BYTES:
             gc.collect()
 
-    def write(self, df: pl.DataFrame) -> None:
-        """Buffer a DataFrame, flushing on memory pressure.
+    def write(self, table: pa.Table) -> None:
+        """Buffer an Arrow table, flushing on memory pressure.
 
-        The DataFrame must contain ``_SHARD_COL`` (int32) and ``_SORT_KEY_COL``
-        columns as produced by ``_items_to_dataframe``.
+        The table must contain ``_PAYLOAD_COL``, ``_SHARD_COL`` (int32), and
+        ``_SORT_KEY_COL`` columns as produced by ``_items_to_table``.
         """
-        if len(df) == 0:
+        if len(table) == 0:
             return
 
-        self._frames.append(df)
-        self._buffer_estimated_bytes += int(df.estimated_size())
+        self._tables.append(table)
+        self._buffer_estimated_bytes += int(table.nbytes)
 
         if self._buffer_estimated_bytes > self._flush_threshold_bytes:
             logger.info(
@@ -714,8 +709,8 @@ def _write_scatter(
     """Route items to target shards, buffer, sort, and flush as Parquet chunk files.
 
     Routing and sort keys are computed here (in Python, since ``key_fn`` and
-    ``sort_fn`` are arbitrary callables) and embedded as helper columns in the DataFrame.
-    Items are batched into DataFrames.
+    ``sort_fn`` are arbitrary callables) and embedded as Arrow columns. Items
+    are batched into tables.
     Writes Parquet chunk files plus one ``metadata.msgpack`` sidecar.
 
     Returns:
@@ -732,9 +727,9 @@ def _write_scatter(
         pending: list[Any] = []
         for item in items:
             pending.append(item)
-            if len(pending) >= _DATAFRAME_ROW_COUNT:
-                writer.write(_items_to_dataframe(pending, key_fn, sort_fn, num_output_shards))
+            if len(pending) >= _TABLE_ROW_COUNT:
+                writer.write(_items_to_table(pending, key_fn, sort_fn, num_output_shards))
                 pending.clear()
         if pending:
-            writer.write(_items_to_dataframe(pending, key_fn, sort_fn, num_output_shards))
+            writer.write(_items_to_table(pending, key_fn, sort_fn, num_output_shards))
         return writer.close()

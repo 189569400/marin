@@ -438,7 +438,7 @@ class SubprocessRunner:
             # faulthandler traceback reaches the parent's log before the
             # process dies.
             child_env = os.environ.copy()
-            child_env["POLARS_MAX_THREADS"] = str(max(1, math.ceil(task.cost.cpu)))
+            child_env["OMP_NUM_THREADS"] = str(max(1, math.ceil(task.cost.cpu)))
             with tempfile.TemporaryDirectory(prefix=f"zephyr-external-sort-{task.shard_idx:04d}-") as sort_dir:
                 returncode = self._child_returncode(
                     [sys.executable, "-u", "-m", "zephyr.shard_subprocess", task_file, result_file, sort_dir],
