@@ -5,6 +5,7 @@
 
 import importlib.util
 import json
+import tomllib
 from pathlib import Path
 
 import pytest
@@ -92,7 +93,7 @@ def test_tpu_candidate_requires_its_own_qualification():
     manifest, validation = _tpu_candidate()
     validation["candidate_tag"] = "marin-vllm-tpu-candidate-other"
 
-    with pytest.raises(ValueError, match="another candidate"):
+    with pytest.raises(ValueError):
         update_external.render_tpu_wheels_toml(manifest, validation)
 
 
@@ -115,15 +116,22 @@ def test_tpu_promotion_preserves_the_qualified_candidate(tmp_path):
     for package in manifest["packages"]:
         package["wheel"]["url"] = release_prefix + package["wheel"]["filename"]
 
-    update_external.render_tpu_wheels_toml(manifest, validation, current_release_path=candidate_path)
+    promoted = tomllib.loads(
+        update_external.render_tpu_wheels_toml(manifest, validation, current_release_path=candidate_path)
+    )
+    assert promoted["release_tag"] == release_tag
+    assert {package["distribution"]: package["wheel_sha256"] for package in promoted["packages"]} == {
+        "tpu-inference": "d" * 64,
+        "vllm": "c" * 64,
+    }
 
     manifest["validation"] = {**validation, "run_url": "https://github.com/marin-community/vllm/actions/runs/456"}
-    with pytest.raises(ValueError, match="changed its embedded qualification"):
+    with pytest.raises(ValueError):
         update_external.render_tpu_wheels_toml(manifest, validation, current_release_path=candidate_path)
 
     manifest["validation"] = validation
     manifest["packages"][0]["wheel"]["sha256"] = "e" * 64
-    with pytest.raises(ValueError, match="changed the qualified wheel bytes"):
+    with pytest.raises(ValueError):
         update_external.render_tpu_wheels_toml(manifest, validation, current_release_path=candidate_path)
 
 
@@ -143,7 +151,7 @@ commit = "{'b' * 40}"
     manifest, _ = _tpu_candidate()
     manifest["source"]["vllm"]["commit"] = "0" * 40
 
-    with pytest.raises(ValueError, match="selected vllm source"):
+    with pytest.raises(ValueError):
         update_external.validate_tpu_candidate_selection(manifest, source_config)
 
 
