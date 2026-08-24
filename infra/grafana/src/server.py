@@ -557,6 +557,7 @@ def create_app(
             return health_alert_rows(runs, hero_signals(target, now, runs), retry_events, now)
 
         return finelog_alert_endpoint("training_health", project)
+
     def finelog_alerts_rl_stalls(_: Request) -> JSONResponse:
         def project(target: ClusterTarget, now: datetime) -> list[dict]:
             progress_metrics = finelog_sources[target.name].query(rl_progress_query(now), max_rows=config.max_rows)
