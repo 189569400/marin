@@ -410,6 +410,30 @@ def test_the_producer_census_separates_the_engine_series_from_the_trainer(store)
     assert {(row[0], row[1]) for row in rows} >= {("marinskyrl", "trainer"), ("marinskyrl", "driver")}
 
 
+def test_every_timeseries_panel_declares_the_columns_its_sql_returns() -> None:
+    """Grafana reads a panel through its declared columns, not through the SQL result.
+
+    A selected column that is not declared is dropped, and a label column typed ``number``
+    renders as nothing. Executing the SQL cannot see either mistake.
+    """
+    dashboard = stitch_all(DASHBOARDS, DASHBOARDS / "panels")["rl_runs.json"]
+
+    for panel in dashboard["panels"]:
+        if panel.get("type") != "timeseries":
+            continue
+        for target in panel["targets"]:
+            (parameter,) = [param for param in target["url_options"]["params"] if param["key"] == "sql"]
+            final_select = re.split(r"\bSELECT\b", parameter["value"])[-1]
+            # `AS` also introduces the target type of a CAST, and those are spelled in caps.
+            selected = {alias for alias in re.findall(r"\bAS (\w+)", final_select) if not alias.isupper()}
+            declared = {column["selector"]: column["type"] for column in target["columns"]}
+
+            assert set(declared) == selected, (
+                f"{panel['title']}: declares {sorted(declared)}, SQL returns {sorted(selected)}"
+            )
+            assert "number" in declared.values(), f"{panel['title']}: no numeric column to plot"
+
+
 def test_every_panel_has_a_distinct_title_id_and_slot() -> None:
     # A duplicated panel renders twice and shares an id, and a test that looks panels up by
     # title cannot see it: the lookup keeps one and the dashboard keeps both.

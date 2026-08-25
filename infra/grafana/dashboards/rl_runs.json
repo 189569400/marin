@@ -404,6 +404,11 @@
             {
               "selector": "series",
               "text": "series",
+              "type": "string"
+            },
+            {
+              "selector": "value",
+              "text": "value",
               "type": "number"
             }
           ]
@@ -834,6 +839,11 @@
             {
               "selector": "series",
               "text": "series",
+              "type": "string"
+            },
+            {
+              "selector": "value",
+              "text": "value",
               "type": "number"
             }
           ]
