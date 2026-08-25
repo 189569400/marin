@@ -4551,6 +4551,7 @@ name = "marin-root"
 version = "0.1.0"
 source = { editable = "." }
 dependencies = [
+    { name = "joblib" },
     { name = "marin-core" },
     { name = "marin-deploy" },
     { name = "marin-ducky" },
@@ -4562,11 +4563,13 @@ dependencies = [
     { name = "marin-levanter" },
     { name = "marin-rigging", extra = ["secrets"] },
     { name = "marin-zephyr" },
+    { name = "scikit-learn" },
     { name = "watchdog" },
 ]
 
 [package.metadata]
 requires-dist = [
+    { name = "joblib" },
     { name = "marin-core", editable = "lib/marin" },
     { name = "marin-deploy", editable = "infra/deploy" },
     { name = "marin-ducky", editable = "lib/ducky" },
@@ -4578,6 +4581,7 @@ requires-dist = [
     { name = "marin-levanter", editable = "lib/levanter" },
     { name = "marin-rigging", extras = ["secrets"], editable = "lib/rigging" },
     { name = "marin-zephyr", editable = "lib/zephyr" },
+    { name = "scikit-learn" },
     { name = "watchdog" },
 ]
 
