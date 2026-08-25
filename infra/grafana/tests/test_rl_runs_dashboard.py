@@ -428,9 +428,9 @@ def test_every_timeseries_panel_declares_the_columns_its_sql_returns() -> None:
             selected = {alias for alias in re.findall(r"\bAS (\w+)", final_select) if not alias.isupper()}
             declared = {column["selector"]: column["type"] for column in target["columns"]}
 
-            assert set(declared) == selected, (
-                f"{panel['title']}: declares {sorted(declared)}, SQL returns {sorted(selected)}"
-            )
+            assert (
+                set(declared) == selected
+            ), f"{panel['title']}: declares {sorted(declared)}, SQL returns {sorted(selected)}"
             assert "number" in declared.values(), f"{panel['title']}: no numeric column to plot"
 
 
