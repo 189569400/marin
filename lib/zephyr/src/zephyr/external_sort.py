@@ -31,7 +31,12 @@ class _SpillRun(NamedTuple):
 
 
 def merged_frame(input_frames: list[DataFrame], sort_key: str) -> DataFrame:
-    """Return one globally ordered DataFusion frame over sorted inputs."""
+    """Return a streaming k-way merge over sorted DataFusion inputs.
+
+    Each input declares its ordering through ``scan_parquet``. DataFusion
+    therefore plans the sort over their union as ``SortPreservingMergeExec``
+    rather than materializing and sorting the combined rows.
+    """
     if not input_frames:
         raise ValueError("input_frames must not be empty")
     merged = input_frames[0]
