@@ -9,16 +9,24 @@ of inputs into local Parquet runs; the final merge yields Arrow record batches.
 """
 
 import logging
+import tempfile
 from collections.abc import Iterator
 from pathlib import Path
 
 import pyarrow as pa
 import pyarrow.parquet as pq
 from datafusion import DataFrame, SessionContext, col
+from iris.cluster.runtime.env import SCRATCH_CACHE_PATH
 
 from zephyr.parquet_scan import scan_parquet
 
 logger = logging.getLogger(__name__)
+
+
+def temporary_external_sort_directory(prefix: str) -> tempfile.TemporaryDirectory[str]:
+    """Create a temporary spill directory on disk-backed scratch when available."""
+    scratch_root = SCRATCH_CACHE_PATH if Path(SCRATCH_CACHE_PATH).is_dir() else None
+    return tempfile.TemporaryDirectory(prefix=prefix, dir=scratch_root)
 
 
 def merged_frame(input_frames: list[DataFrame], sort_key: str) -> DataFrame:

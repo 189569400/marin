@@ -18,6 +18,7 @@ import fsspec
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
+import zephyr.external_sort as external_sort_module
 from fsspec.implementations.local import LocalFileSystem
 from iris.env_resources import TaskResources
 from zephyr.external_sort import external_sort_merge
@@ -286,11 +287,10 @@ def test_scatter_with_combiner(tmp_path):
     assert recovered[0] == {"k": "a", "v": 3}
 
 
-def test_merge_sorted_chunks_external_trigger(tmp_path):
-    """merge_sorted_chunks successfully spills to disk when budget is exceeded."""
+def test_merge_sorted_chunks_remote_external_sort_uses_disk_scratch(tmp_path, monkeypatch):
+    """Remote shuffle outputs spill through Iris's disk-backed scratch mount."""
     items = [{"k": i, "v": i} for i in range(10)]
     data_path = str(tmp_path / "shard-0000/scatter/")
-    # Write many small chunks
     writer = ScatterWriter(data_path=data_path, key_fn=_key, source_shard=0)
     for i in range(10):
         writer.write(_items_to_table([items[i]], _key, None, 1))
@@ -299,16 +299,21 @@ def test_merge_sorted_chunks_external_trigger(tmp_path):
     shard = ScatterReader.from_sidecars(scatter_paths, 0)
 
     # Force external sort with a payload estimate above the merge budget.
-    external_dir = tmp_path / "sort_work"
-    external_dir.mkdir()
+    scratch_root = tmp_path / "cache"
+    scratch_root.mkdir()
+    monkeypatch.setattr(external_sort_module, "SCRATCH_CACHE_PATH", str(scratch_root))
     shard.shard_payload_bytes = 1_000_000
 
     with patch("iris.env_resources.TaskResources.from_environment") as mock_res:
         mock_res.return_value = TaskResources(memory_bytes=1_000_000, cpu_cores=1, gpu_count=0, tpu_count=0)
-        merged = list(shard.merge_sorted_chunks(external_sort_dir=str(external_dir)))
+        merged = shard.merge_sorted_chunks(external_sort_dir="gs://bucket/external-sort")
+        first = next(merged)
+        spill_dirs = list(scratch_root.glob("zephyr-datafusion-sort-*"))
+        remaining = list(merged)
 
-    assert len(merged) == 10
-    assert [item["k"] for item in merged] == list(range(10))
+    assert len(spill_dirs) == 1
+    assert [item["k"] for item in [first, *remaining]] == list(range(10))
+    assert list(scratch_root.iterdir()) == []
 
 
 def test_scatter_null_keys(tmp_path):

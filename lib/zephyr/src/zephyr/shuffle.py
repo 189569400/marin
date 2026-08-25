@@ -31,7 +31,6 @@ import io
 import logging
 import math
 import os
-import tempfile
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import ExitStack
@@ -51,7 +50,7 @@ from rigging.filesystem.factory import open_url, url_to_fs
 from rigging.filesystem.storage_path import StoragePath
 from rigging.timing import RateLimiter, log_time
 
-from zephyr.external_sort import external_sort_merge, merged_frame
+from zephyr.external_sort import external_sort_merge, merged_frame, temporary_external_sort_directory
 from zephyr.parquet_scan import datafusion_context, register_object_stores, scan_parquet
 from zephyr.shard_keys import encode_key, hash_encoded_key
 from zephyr.worker_context import _worker_ctx_var
@@ -305,7 +304,7 @@ def _local_spill_directory(external_sort_dir: str, stack: ExitStack) -> str:
         path = parsed.path if parsed.scheme == "file" else external_sort_dir
         os.makedirs(path, exist_ok=True)
         return path
-    return stack.enter_context(tempfile.TemporaryDirectory(prefix="zephyr-datafusion-sort-"))
+    return stack.enter_context(temporary_external_sort_directory(prefix="zephyr-datafusion-sort-"))
 
 
 # ---------------------------------------------------------------------------
