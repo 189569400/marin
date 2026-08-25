@@ -123,9 +123,8 @@ class GcpStandaloneWorkerHandle(RemoteExecWorkerBase):
     Uses GceRemoteExec for SSH via `gcloud compute ssh`.
     Supports terminate, set_labels, and set_metadata operations via GcpService.
 
-    _vm_id is the Iris worker ID (may differ from GCE instance name after
-    construct_worker_id). _gce_vm_name is the real GCE instance name used for
-    gcloud commands.
+    ``_vm_id`` is the Iris worker ID and may differ from the GCE instance name
+    used by gcloud.
     """
 
     _gce_vm_name: str = ""
@@ -138,6 +137,18 @@ class GcpStandaloneWorkerHandle(RemoteExecWorkerBase):
     def __post_init__(self) -> None:
         if self._gcp_service is None:
             raise ValueError("_gcp_service is required")
+
+    @property
+    def gce_vm_name(self) -> str:
+        return self._gce_vm_name
+
+    @property
+    def zone(self) -> str:
+        return self._zone
+
+    @property
+    def project_id(self) -> str:
+        return self._project_id
 
     def status(self) -> WorkerStatus:
         assert self._gcp_service is not None
