@@ -20,6 +20,7 @@ Routes, grouped by source (cluster is a path segment where it applies):
     GET /finelog/marin/alerts/training_telemetry watched hero runs + silent-telemetry value(0|1)
     GET /finelog/marin/alerts/training_optimizer watched hero runs + optimizer-fault value(0|1)
     GET /finelog/marin/alerts/training_health    watched hero runs + degraded-signal value(0|1)
+    GET /finelog/marin/alerts/rl_stalls          reporting RL runs + stalled-progress value(0|1)
     GET /finelog/marin/alerts/zephyr_stalls      active pipelines + stalled-progress value(0|1)
     GET /iris/{cluster}/job_counts               root-job counts by state (in-flight + 24h terminal)
     GET /iris/{cluster}/jobs?cluster=             recent jobs visible through one federation peer
@@ -119,6 +120,7 @@ from loom_alerts import (
 )
 from loss_spikes import loss_spike_alert_rows, loss_window_query
 from nightly_config import NIGHTLY_LANES
+from rl_stalls import rl_progress_query, rl_stall_alert_rows
 from starlette.applications import Starlette
 from starlette.requests import Request
 from starlette.responses import JSONResponse
@@ -581,6 +583,13 @@ def create_app(
 
         return finelog_alert_endpoint("training_health", project)
 
+    def finelog_alerts_rl_stalls(_: Request) -> JSONResponse:
+        def project(target: ClusterTarget, now: datetime) -> list[dict]:
+            progress_metrics = finelog_sources[target.name].query(rl_progress_query(now), max_rows=config.max_rows)
+            return rl_stall_alert_rows(progress_metrics, now)
+
+        return finelog_alert_endpoint("rl_stalls", project)
+
     def finelog_alerts_zephyr_stalls(_: Request) -> JSONResponse:
         def project(target: ClusterTarget, now: datetime) -> list[dict]:
             progress_metrics = finelog_sources[target.name].query(zephyr_progress_query(now), max_rows=config.max_rows)
@@ -839,6 +848,7 @@ def create_app(
             Route(f"/finelog/{_FINELOG_HUB_CLUSTER}/alerts/training_telemetry", finelog_alerts_training_telemetry),
             Route(f"/finelog/{_FINELOG_HUB_CLUSTER}/alerts/training_optimizer", finelog_alerts_training_optimizer),
             Route(f"/finelog/{_FINELOG_HUB_CLUSTER}/alerts/training_health", finelog_alerts_training_health),
+            Route(f"/finelog/{_FINELOG_HUB_CLUSTER}/alerts/rl_stalls", finelog_alerts_rl_stalls),
             Route(f"/finelog/{_FINELOG_HUB_CLUSTER}/alerts/zephyr_stalls", finelog_alerts_zephyr_stalls),
             Route("/iris/{cluster}/job_counts", iris_job_counts),
             Route("/iris/{cluster}/jobs", iris_jobs),

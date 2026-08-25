@@ -376,7 +376,6 @@ window to its floor is what separates a divergence from the single excursion
 skip-step already absorbs. It takes the `notification=hero-run` route as well: a
 hero run diverging unwatched costs more than a false page, which a silence
 answers. Both hero rules share one enrolment query per cache interval.
-
 Three more rules carry the rest of the hero on-call policy, the checks the
 standalone Pushover monitor applies — see
 [the run-health contract](../../docs/ops/hero-run-health-alerts.md).
@@ -398,6 +397,17 @@ newest execution process zero reports so a retry cannot mix two attempts; the
 loss-jump check filters its two windows to that execution for the same reason.
 `TrainingProgressStalled` labels a silent run `telemetry_gone` and emits a zero
 rather than firing beside `TrainingTelemetryGone`, so one outage stays one page.
+
+A warning-only RL rule reads fresh `progress_time_seconds` rows
+from `service=marinskyrl` telemetry and waits 30 minutes, a threshold set above the hero
+rule's 15 because generation dominates an RL step and a single rollout phase can
+legitimately run for minutes. It keys on the promoted `run_id` column and the execution
+UID, so concurrent attempts of one run stay separate. Note what this implies: stall
+detection here is **per producer and opt-in**, not a fleet-wide service. Both hero
+enrolment paths gate on the `hero-` name — `task_state_query` matches `root_job_id LIKE
+'%/hero-%-coord'`, and `phase_enrollment_query` requires `service = 'levanter'` with
+`run_id LIKE 'hero-%'` — so an RL run joins neither, whatever metric vocabulary it
+adopts. A new producer that wants alerting adds a reader.
 A warning-only Zephyr rule reads fresh
 `progress_time_seconds` rows from `service=zephyr` telemetry. It waits 45 minutes after a
 stage start or shard completion, then remains pending for five minutes. The
