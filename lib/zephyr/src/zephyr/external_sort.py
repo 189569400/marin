@@ -1,25 +1,24 @@
 # Copyright The Marin Authors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Bounded external merge sort over Polars LazyFrame streams.
+"""Bounded external merge sort over DataFusion streams.
 
 The reduce stage uses this when an in-memory merge of its scatter chunks would
-exceed the task memory budget.
-
-The first pass consumes the input frames in groups of ``fan_in`` frames. Each
-group produces a sorted Parquet run. Later passes merge at most
-``max_merge_fan_in`` runs. Thus, the final streaming merge has a bounded input
-count. The function deletes all run files after completion or an error.
+exceed the task memory budget. Intermediate Parquet runs use Zephyr's stage
+filesystem, including GCS for production stage paths.
 """
 
 import logging
 from collections.abc import Iterator
 from typing import NamedTuple
 
-import polars as pl
+import pyarrow as pa
+import pyarrow.parquet as pq
+from datafusion import DataFrame, SessionContext, col
 from rigging.filesystem.factory import open_url, url_to_fs
+from rigging.filesystem.storage_path import prefix_join
 
-from zephyr.parquet_scan import scan_parquet
+from zephyr.parquet_scan import register_object_stores, scan_parquet
 
 logger = logging.getLogger(__name__)
 
@@ -31,37 +30,38 @@ class _SpillRun(NamedTuple):
     path: str
 
 
+def merged_frame(input_frames: list[DataFrame], sort_key: str) -> DataFrame:
+    """Return a streaming k-way merge over sorted DataFusion inputs.
+
+    Each input declares its ordering through ``scan_parquet``. DataFusion
+    therefore plans the sort over their union as ``SortPreservingMergeExec``
+    rather than materializing and sorting the combined rows.
+    """
+    if not input_frames:
+        raise ValueError("input_frames must not be empty")
+    merged = input_frames[0]
+    for frame in input_frames[1:]:
+        merged = merged.union(frame)
+    return merged.sort(col(sort_key).sort())
+
+
 def external_sort_merge(
-    input_frames: list[pl.LazyFrame],
+    context: SessionContext,
+    input_frames: list[DataFrame],
     sort_key: str,
     external_sort_dir: str,
     fan_in: int,
     max_merge_fan_in: int,
     shard: int,
-) -> Iterator[pl.DataFrame]:
-    """Merge sorted LazyFrames with a bounded external sort.
+) -> Iterator[pa.RecordBatch]:
+    """Merge sorted DataFusion frames through bounded Parquet runs.
 
     The first pass merges groups of at most ``fan_in`` frames. Additional
     passes limit each merge to ``max_merge_fan_in`` runs. The final merge
-    streams DataFrame batches. The function deletes run files after completion
+    streams Arrow batches. All intermediate files are removed after completion
     or an error.
-
-    Args:
-        input_frames: LazyFrames already sorted ascending on ``sort_key``. Order
-            within each frame must match the global sort order for that key.
-        sort_key: Column used for k-way merge (shuffle uses the binary sort-key
-            column whose byte encoding preserves total order).
-        external_sort_dir: Writable directory for intermediate run files (local
-            temp dir or ``gs://.../stage1-external-sort/shard-NNNN``).
-        fan_in: Maximum frames merged in one pass-1 group; bounds peak memory
-            during pass 1. Callers typically use ``ceil(sqrt(n_chunks))``.
-        max_merge_fan_in: Maximum run files in all later merges.
-        shard: Target shard id for log messages only.
-
-    Yields:
-        :class:`polars.DataFrame` batches in global merged sort order.
     """
-    if len(input_frames) == 0:
+    if not input_frames:
         return
     if fan_in < 1:
         raise ValueError(f"fan_in must be at least 1, got {fan_in}")
@@ -70,19 +70,27 @@ def external_sort_merge(
 
     spill_fs, spill_dir = url_to_fs(external_sort_dir)
     spill_fs.makedirs(spill_dir, exist_ok=True)
+    register_object_stores(context, [external_sort_dir])
 
     logger.info("[shard %d] External sort: pass-1 fan_in=%d", shard, fan_in)
-
     spill_files: set[str] = set()
 
-    def write_run(frames: list[pl.LazyFrame], pass_index: int, run_index: int) -> _SpillRun:
-        run_name = f"pass-{pass_index:04d}-run-{run_index:04d}.spill"
-        run = _SpillRun(url=f"{external_sort_dir}/{run_name}", path=f"{spill_dir}/{run_name}")
+    def write_run(frames: list[DataFrame], pass_index: int, run_index: int) -> _SpillRun:
+        run_name = f"pass-{pass_index:04d}-run-{run_index:04d}.parquet"
+        run = _SpillRun(
+            url=prefix_join(external_sort_dir, run_name),
+            path=prefix_join(spill_dir, run_name),
+        )
         spill_files.add(run.path)
-        merged = pl.merge_sorted(frames, key=sort_key)
+        merged = merged_frame(frames, sort_key)
         with open_url(run.url, "wb") as output:
-            merged.sink_parquet(output, compression="zstd")
+            with pq.ParquetWriter(output, merged.schema(), compression="zstd") as writer:
+                for batch in merged.execute_stream():
+                    writer.write_batch(batch.to_pyarrow())
         return run
+
+    def run_frame(run: _SpillRun, schema: pa.Schema) -> DataFrame:
+        return scan_parquet(context, run.url, schema=schema, sorted_by=(sort_key,))
 
     def delete_runs(runs: list[_SpillRun]) -> None:
         paths = [run.path for run in runs]
@@ -99,6 +107,7 @@ def external_sort_merge(
             runs.append(run)
             logger.info("[shard %d] External sort: wrote run %d to %s", shard, run_index, run.url)
 
+        schema = input_frames[0].schema()
         pass_index = 1
         while len(runs) > max_merge_fan_in:
             logger.info(
@@ -117,7 +126,7 @@ def external_sort_merge(
                     continue
                 next_runs.append(
                     write_run(
-                        [scan_parquet(run.url) for run in run_batch],
+                        [run_frame(run, schema) for run in run_batch],
                         pass_index=pass_index,
                         run_index=run_index,
                     )
@@ -128,8 +137,9 @@ def external_sort_merge(
             pass_index += 1
 
         logger.info("[shard %d] External sort: final merge of %d run files", shard, len(runs))
-        merged = pl.merge_sorted([scan_parquet(run.url) for run in runs], key=sort_key)
-        yield from merged.collect_batches()
+        final = merged_frame([run_frame(run, schema) for run in runs], sort_key)
+        for batch in final.execute_stream():
+            yield batch.to_pyarrow()
     finally:
         if spill_files:
             try:
