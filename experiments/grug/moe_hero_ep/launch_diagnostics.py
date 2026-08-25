@@ -44,8 +44,10 @@ from experiments.grug.moe_hero_ep.hero_recipe import (
 )
 from experiments.grug.moe_hero_ep.heuristic import build_hero_configs
 from experiments.grug.moe_hero_ep.train import (
+    RAGGED_MOE_IMPLEMENTATION,
     GrugEvalConfig,
     GrugRunConfig,
+    MasterParamMode,
     TrainingDataMode,
     WatchMode,
     _compute_flops,
@@ -69,6 +71,9 @@ def build_diagnostic_run(
     intermediate_dim: int | None = None,
     capacity_factor: float | None = None,
     latent_dim: int | None = None,
+    moe_implementation: str | None = None,
+    master_param_mode: MasterParamMode = MasterParamMode.FP32_PINNED_HOST,
+    processes_per_task: int = HERO_PROCESSES_PER_TASK,
     eval_every: int = 0,
     save_checkpoints: bool = False,
     checkpoint_interval: timedelta = HERO_CHECKPOINT_INTERVAL,
@@ -128,6 +133,7 @@ def build_diagnostic_run(
             ("intermediate_dim", intermediate_dim),
             ("capacity_factor", capacity_factor),
             ("latent_dim", latent_dim),
+            ("moe_implementation", moe_implementation),
         )
         if value is not None
     }
@@ -142,13 +148,21 @@ def build_diagnostic_run(
         raise ValueError(
             f"local expert count={local_experts} must be divisible by num_expert_waves={model.num_expert_waves}"
         )
-    if model.moe_implementation != "fixed_pooled_wave_all_to_all":
-        raise AssertionError(f"unexpected hero MoE implementation: {model.moe_implementation}")
-    if model.pooled_transport_capacity_factor is None:
+    # The ragged transport's collectives address peers per GPU, so a task holding several GPUs in
+    # one process cannot run it. Rejecting it here costs a second; the same mistake reaching the
+    # cluster costs a 16-node allocation and a compile before it fails.
+    if model.moe_implementation == RAGGED_MOE_IMPLEMENTATION and processes_per_task != HERO_GPUS_PER_NODE:
+        raise ValueError(
+            f"{RAGGED_MOE_IMPLEMENTATION} needs one process per GPU: pass "
+            f"processes_per_task={HERO_GPUS_PER_NODE}, got {processes_per_task}"
+        )
+    pooled = model.moe_implementation == "fixed_pooled_wave_all_to_all"
+    if pooled and model.pooled_transport_capacity_factor is None:
         raise AssertionError("the pooled-wave hero requires a transport capacity factor")
     backend_tag = model.moe_implementation.replace("_", "-")
     capacity_tag = f"capacity-{model.capacity_factor:g}"
-    transport_capacity_tag = f"transport-capacity-{model.pooled_transport_capacity_factor:g}"
+    # Only the pooled transport has a receiver capacity of its own to report.
+    transport_capacity_tags = (f"transport-capacity-{model.pooled_transport_capacity_factor:g}",) if pooled else ()
     wave_tag = f"expert-waves-{model.num_expert_waves}"
     size_tag = f"e{model.num_experts}-i{model.intermediate_dim}"
     wandb_project = os.environ.get("WANDB_PROJECT") or DEFAULT_WANDB_PROJECT
@@ -157,6 +171,7 @@ def build_diagnostic_run(
         training_data_mode=training_data_mode,
         watch_mode=watch_mode,
         save_checkpoints=save_checkpoints,
+        master_param_mode=master_param_mode,
     )
     train_resources = ResourceConfig.with_gpu(
         "GB200",
@@ -178,6 +193,7 @@ def build_diagnostic_run(
             seed=seed,
             train_batch_size=batch_size,
             num_train_steps=total_schedule_steps,
+            master_param_mode=master_param_mode,
             profiler=ProfilerConfig(
                 enabled=profile_steps > 0,
                 start_step=profile_start_step,
@@ -202,7 +218,8 @@ def build_diagnostic_run(
                     "ep",
                     backend_tag,
                     capacity_tag,
-                    transport_capacity_tag,
+                    f"master-params-{master_param_mode.value.replace('_', '-')}",
+                    *transport_capacity_tags,
                     wave_tag,
                     size_tag,
                     "gb200",
@@ -255,7 +272,7 @@ def build_diagnostic_run(
                 else None
             ),
             stop_after_steps=num_steps,
-            processes_per_task=HERO_PROCESSES_PER_TASK,
+            processes_per_task=processes_per_task,
         )
 
     return ArtifactStep(
@@ -331,6 +348,31 @@ def build_diagnostic_run(
     default=HERO_EP_BATCH_SIZE,
     show_default=True,
     help="Global sequences per step. This value does not scale with --dp-racks.",
+)
+@click.option(
+    "--moe-implementation",
+    default=None,
+    help="Override the MoE backend, e.g. ragged_all_to_all. Defaults to the hero spec.",
+)
+@click.option(
+    "--master-params",
+    type=click.Choice([mode.value for mode in MasterParamMode]),
+    default=MasterParamMode.FP32_PINNED_HOST.value,
+    show_default=True,
+    help=(
+        "Where the authoritative fp32 weights live. Disabling the master keeps them on device and "
+        "measured 1.78 percent faster on the ragged transport, which does not need the memory relief."
+    ),
+)
+@click.option(
+    "--processes-per-task",
+    type=click.IntRange(min=1),
+    default=HERO_PROCESSES_PER_TASK,
+    show_default=True,
+    help=(
+        "JAX processes per node. The default suits the pooled-wave hero; the ragged transport "
+        "needs one process per GPU, so pass the node's GPU count with it."
+    ),
 )
 @click.option(
     "--latent-dim",
@@ -418,6 +460,9 @@ def main(
     intermediate_dim: int | None,
     capacity_factor: float | None,
     latent_dim: int | None,
+    moe_implementation: str | None,
+    master_params: str,
+    processes_per_task: int,
     save_checkpoints: bool,
     checkpoint_minutes: float,
     checkpoint_path: str | None,
@@ -440,6 +485,9 @@ def main(
         intermediate_dim=intermediate_dim,
         capacity_factor=capacity_factor,
         latent_dim=latent_dim,
+        moe_implementation=moe_implementation,
+        master_param_mode=MasterParamMode(master_params),
+        processes_per_task=processes_per_task,
         save_checkpoints=save_checkpoints,
         checkpoint_interval=timedelta(minutes=checkpoint_minutes),
         checkpoint_path=checkpoint_path,
