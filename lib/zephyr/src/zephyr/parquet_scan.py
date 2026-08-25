@@ -28,10 +28,14 @@ class ObjectStoreRegistry(Protocol):
     def register_object_store(self, scheme: str, store: Any, host: str | None = None) -> None: ...
 
 
-def datafusion_context(*, memory_limit_bytes: int | None = None, spill_dir: str | None = None) -> SessionContext:
-    """Create a DataFusion context sized for one Zephyr shard task."""
+def datafusion_context(*, memory_limit_bytes: int | None = None) -> SessionContext:
+    """Create a DataFusion context sized for one Zephyr shard task.
+
+    DataFusion's native disk manager is disabled. Zephyr bounds large shuffle
+    merges itself with explicit Parquet runs on the stage filesystem.
+    """
     config = SessionConfig().with_batch_size(_DATAFUSION_BATCH_SIZE).with_target_partitions(max(1, pa.cpu_count()))
-    runtime = RuntimeEnvBuilder()
+    runtime = RuntimeEnvBuilder().with_disk_manager_disabled()
     if memory_limit_bytes is not None:
         sort_spill_reservation_bytes = min(
             _DEFAULT_SORT_SPILL_RESERVATION_BYTES,
@@ -41,10 +45,7 @@ def datafusion_context(*, memory_limit_bytes: int | None = None, spill_dir: str 
             "datafusion.execution.sort_spill_reservation_bytes",
             str(sort_spill_reservation_bytes),
         )
-        runtime = runtime.with_fair_spill_pool(max(1, memory_limit_bytes))
-        runtime = (
-            runtime.with_disk_manager_specified(spill_dir) if spill_dir is not None else runtime.with_disk_manager_os()
-        )
+        runtime = runtime.with_greedy_memory_pool(max(1, memory_limit_bytes))
     return SessionContext(config, runtime)
 
 

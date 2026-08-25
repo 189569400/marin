@@ -42,7 +42,6 @@ import psutil
 from rigging.filesystem.storage_path import StoragePath
 
 from zephyr import counters
-from zephyr.external_sort import temporary_external_sort_directory
 from zephyr.plan import Scatter, StageContext, run_stage
 from zephyr.stage_io import (
     ShardTask,
@@ -440,13 +439,12 @@ class SubprocessRunner:
             # process dies.
             child_env = os.environ.copy()
             child_env["OMP_NUM_THREADS"] = str(max(1, math.ceil(task.cost.cpu)))
-            with temporary_external_sort_directory(prefix=f"zephyr-external-sort-{task.shard_idx:04d}-") as sort_dir:
-                returncode = self._child_returncode(
-                    [sys.executable, "-u", "-m", "zephyr.shard_subprocess", task_file, result_file, sort_dir],
-                    child_env,
-                    execution_id,
-                    task.stage_name,
-                )
+            returncode = self._child_returncode(
+                [sys.executable, "-u", "-m", "zephyr.shard_subprocess", task_file, result_file],
+                child_env,
+                execution_id,
+                task.stage_name,
+            )
 
             if returncode != 0:
                 # Linux OOM-killer sends SIGKILL → returncode == -9. Distinguish

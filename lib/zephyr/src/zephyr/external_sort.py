@@ -3,30 +3,30 @@
 
 """Bounded external merge sort over DataFusion streams.
 
-The reduce stage uses this when opening every sorted scatter chunk in one
-merge would exceed the task memory budget. Each pass merges a bounded number
-of inputs into local Parquet runs; the final merge yields Arrow record batches.
+The reduce stage uses this when an in-memory merge of its scatter chunks would
+exceed the task memory budget. Intermediate Parquet runs use Zephyr's stage
+filesystem, including GCS for production stage paths.
 """
 
 import logging
-import tempfile
 from collections.abc import Iterator
-from pathlib import Path
+from typing import NamedTuple
 
 import pyarrow as pa
 import pyarrow.parquet as pq
 from datafusion import DataFrame, SessionContext, col
-from iris.cluster.runtime.env import SCRATCH_CACHE_PATH
+from rigging.filesystem.factory import open_url, url_to_fs
 
-from zephyr.parquet_scan import scan_parquet
+from zephyr.parquet_scan import register_object_stores, scan_parquet
 
 logger = logging.getLogger(__name__)
 
 
-def temporary_external_sort_directory(prefix: str) -> tempfile.TemporaryDirectory[str]:
-    """Create a temporary spill directory on disk-backed scratch when available."""
-    scratch_root = SCRATCH_CACHE_PATH if Path(SCRATCH_CACHE_PATH).is_dir() else None
-    return tempfile.TemporaryDirectory(prefix=prefix, dir=scratch_root)
+class _SpillRun(NamedTuple):
+    """One sorted run file, addressed both as a URL and as a filesystem path."""
+
+    url: str
+    path: str
 
 
 def merged_frame(input_frames: list[DataFrame], sort_key: str) -> DataFrame:
@@ -48,11 +48,12 @@ def external_sort_merge(
     max_merge_fan_in: int,
     shard: int,
 ) -> Iterator[pa.RecordBatch]:
-    """Merge sorted DataFusion frames through bounded local Parquet runs.
+    """Merge sorted DataFusion frames through bounded Parquet runs.
 
     The first pass merges groups of at most ``fan_in`` frames. Additional
-    passes limit each merge to ``max_merge_fan_in`` runs. All intermediate
-    files are removed after completion or an error.
+    passes limit each merge to ``max_merge_fan_in`` runs. The final merge
+    streams Arrow batches. All intermediate files are removed after completion
+    or an error.
     """
     if not input_frames:
         return
@@ -61,35 +62,41 @@ def external_sort_merge(
     if max_merge_fan_in < 2:
         raise ValueError(f"max_merge_fan_in must be at least 2, got {max_merge_fan_in}")
 
-    spill_dir = Path(external_sort_dir)
-    spill_dir.mkdir(parents=True, exist_ok=True)
-    logger.info("[shard %d] External sort: pass-1 fan_in=%d", shard, fan_in)
-    spill_files: set[Path] = set()
+    spill_fs, spill_dir = url_to_fs(external_sort_dir)
+    spill_fs.makedirs(spill_dir, exist_ok=True)
+    register_object_stores(context, [external_sort_dir])
 
-    def write_run(frames: list[DataFrame], pass_index: int, run_index: int) -> Path:
-        run = spill_dir / f"pass-{pass_index:04d}-run-{run_index:04d}.parquet"
-        spill_files.add(run)
+    logger.info("[shard %d] External sort: pass-1 fan_in=%d", shard, fan_in)
+    spill_files: set[str] = set()
+
+    def write_run(frames: list[DataFrame], pass_index: int, run_index: int) -> _SpillRun:
+        run_name = f"pass-{pass_index:04d}-run-{run_index:04d}.parquet"
+        run = _SpillRun(url=f"{external_sort_dir}/{run_name}", path=f"{spill_dir}/{run_name}")
+        spill_files.add(run.path)
         merged = merged_frame(frames, sort_key)
-        with pq.ParquetWriter(run, merged.schema(), compression="zstd") as writer:
-            for batch in merged.execute_stream():
-                writer.write_batch(batch.to_pyarrow())
+        with open_url(run.url, "wb") as output:
+            with pq.ParquetWriter(output, merged.schema(), compression="zstd") as writer:
+                for batch in merged.execute_stream():
+                    writer.write_batch(batch.to_pyarrow())
         return run
 
-    def run_frame(run: Path, schema: pa.Schema) -> DataFrame:
-        return scan_parquet(context, str(run), schema=schema, sorted_by=(sort_key,))
+    def run_frame(run: _SpillRun, schema: pa.Schema) -> DataFrame:
+        return scan_parquet(context, run.url, schema=schema, sorted_by=(sort_key,))
 
-    def delete_runs(runs: list[Path]) -> None:
-        for run in runs:
-            run.unlink()
-            spill_files.discard(run)
+    def delete_runs(runs: list[_SpillRun]) -> None:
+        paths = [run.path for run in runs]
+        if not paths:
+            return
+        spill_fs.rm(paths)
+        spill_files.difference_update(paths)
 
     try:
         batches = [input_frames[i : i + fan_in] for i in range(0, len(input_frames), fan_in)]
-        runs: list[Path] = []
+        runs: list[_SpillRun] = []
         for run_index, batch in enumerate(batches):
             run = write_run(batch, pass_index=0, run_index=run_index)
             runs.append(run)
-            logger.info("[shard %d] External sort: wrote run %d to %s", shard, run_index, run)
+            logger.info("[shard %d] External sort: wrote run %d to %s", shard, run_index, run.url)
 
         schema = input_frames[0].schema()
         pass_index = 1
@@ -101,8 +108,8 @@ def external_sort_merge(
                 len(runs),
                 max_merge_fan_in,
             )
-            next_runs: list[Path] = []
-            consumed_runs: list[Path] = []
+            next_runs: list[_SpillRun] = []
+            consumed_runs: list[_SpillRun] = []
             run_batches = [runs[i : i + max_merge_fan_in] for i in range(0, len(runs), max_merge_fan_in)]
             for run_index, run_batch in enumerate(run_batches):
                 if len(run_batch) == 1:
@@ -125,8 +132,8 @@ def external_sort_merge(
         for batch in final.execute_stream():
             yield batch.to_pyarrow()
     finally:
-        for path in sorted(spill_files):
+        if spill_files:
             try:
-                path.unlink()
-            except OSError:
-                logger.warning("Failed to delete external-sort run file %s", path, exc_info=True)
+                spill_fs.rm(sorted(spill_files))
+            except Exception:
+                logger.warning("Failed to delete external-sort run files under %s", spill_dir, exc_info=True)

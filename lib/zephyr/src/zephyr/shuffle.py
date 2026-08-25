@@ -14,7 +14,7 @@ On the read side, each reducer uses DataFusion predicate pushdown to scan only
 its target shard. Row-group statistics skip non-matching groups via byte-range
 GETs, so each reducer reads roughly 1/N of each file. DataFusion preserves the
 declared file ordering and performs the global k-way merge. Large merges use a
-bounded multi-pass merge with local Parquet runs.
+bounded multi-pass merge with Parquet runs on the stage filesystem.
 
 Write-side memory is bounded by buffer size: when the sum of Arrow table
 buffers exceeds ``_SCATTER_FLUSH_MEMORY_FRACTION`` of available task memory,
@@ -30,13 +30,10 @@ import gc
 import io
 import logging
 import math
-import os
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Iterator
-from contextlib import ExitStack
 from dataclasses import dataclass
 from typing import Any, ClassVar, Protocol
-from urllib.parse import urlparse
 
 import cloudpickle
 import humanfriendly
@@ -50,7 +47,7 @@ from rigging.filesystem.factory import open_url, url_to_fs
 from rigging.filesystem.storage_path import StoragePath
 from rigging.timing import RateLimiter, log_time
 
-from zephyr.external_sort import external_sort_merge, merged_frame, temporary_external_sort_directory
+from zephyr.external_sort import external_sort_merge, merged_frame
 from zephyr.parquet_scan import datafusion_context, register_object_stores, scan_parquet
 from zephyr.shard_keys import encode_key, hash_encoded_key
 from zephyr.worker_context import _worker_ctx_var
@@ -297,16 +294,6 @@ class _Sidecar:
         return [s for s in ordered if s is not None]
 
 
-def _local_spill_directory(external_sort_dir: str, stack: ExitStack) -> str:
-    """Return a local directory suitable for DataFusion spill files."""
-    parsed = urlparse(external_sort_dir)
-    if parsed.scheme in ("", "file"):
-        path = parsed.path if parsed.scheme == "file" else external_sort_dir
-        os.makedirs(path, exist_ok=True)
-        return path
-    return stack.enter_context(temporary_external_sort_directory(prefix="zephyr-datafusion-sort-"))
-
-
 # ---------------------------------------------------------------------------
 # ScatterReader: built from manifest, fed to Reduce
 # ---------------------------------------------------------------------------
@@ -429,43 +416,40 @@ class ScatterReader:
         memory_bytes = _task_memory_bytes()
         merge_memory_bytes = int(memory_bytes * _SCATTER_READ_MEMORY_FRACTION)
 
-        with ExitStack() as stack:
-            spill_dir = _local_spill_directory(external_sort_dir, stack)
-            context = datafusion_context(memory_limit_bytes=merge_memory_bytes, spill_dir=spill_dir)
-            frames = self.get_frames(context)
+        context = datafusion_context(memory_limit_bytes=merge_memory_bytes)
+        frames = self.get_frames(context)
 
-            if estimated_merge_memory_bytes * overhead > merge_memory_bytes:
-                fan_in = math.ceil(math.sqrt(self.total_chunks))
-                logger.info(
-                    "[shard %d] Merging %d chunks via external sort "
-                    "(%s memory needed > %s memory available); fan_in=%d",
-                    self._target_shard,
-                    self.total_chunks,
-                    humanfriendly.format_size(estimated_merge_memory_bytes * overhead, binary=True),
-                    humanfriendly.format_size(merge_memory_bytes, binary=True),
-                    fan_in,
-                )
-                batches = external_sort_merge(
-                    context=context,
-                    input_frames=frames,
-                    sort_key=_SORT_KEY_COL,
-                    external_sort_dir=spill_dir,
-                    fan_in=fan_in,
-                    max_merge_fan_in=_EXTERNAL_SORT_MAX_MERGE_FAN_IN,
-                    shard=self._target_shard,
-                )
-            else:
-                logger.info(
-                    "[shard %d] Merging %d chunks in memory (%s memory needed < %s memory available)",
-                    self._target_shard,
-                    self.total_chunks,
-                    humanfriendly.format_size(estimated_merge_memory_bytes * overhead, binary=True),
-                    humanfriendly.format_size(merge_memory_bytes, binary=True),
-                )
-                batches = (batch.to_pyarrow() for batch in merged_frame(frames, _SORT_KEY_COL).execute_stream())
+        if estimated_merge_memory_bytes * overhead > merge_memory_bytes:
+            fan_in = math.ceil(math.sqrt(self.total_chunks))
+            logger.info(
+                "[shard %d] Merging %d chunks via external sort " "(%s memory needed > %s memory available); fan_in=%d",
+                self._target_shard,
+                self.total_chunks,
+                humanfriendly.format_size(estimated_merge_memory_bytes * overhead, binary=True),
+                humanfriendly.format_size(merge_memory_bytes, binary=True),
+                fan_in,
+            )
+            batches = external_sort_merge(
+                context=context,
+                input_frames=frames,
+                sort_key=_SORT_KEY_COL,
+                external_sort_dir=external_sort_dir,
+                fan_in=fan_in,
+                max_merge_fan_in=_EXTERNAL_SORT_MAX_MERGE_FAN_IN,
+                shard=self._target_shard,
+            )
+        else:
+            logger.info(
+                "[shard %d] Merging %d chunks in memory (%s memory needed < %s memory available)",
+                self._target_shard,
+                self.total_chunks,
+                humanfriendly.format_size(estimated_merge_memory_bytes * overhead, binary=True),
+                humanfriendly.format_size(merge_memory_bytes, binary=True),
+            )
+            batches = (batch.to_pyarrow() for batch in merged_frame(frames, _SORT_KEY_COL).execute_stream())
 
-            for batch in batches:
-                yield from _table_to_items(batch)
+        for batch in batches:
+            yield from _table_to_items(batch)
 
 
 # ---------------------------------------------------------------------------

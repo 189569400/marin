@@ -11,7 +11,9 @@ import itertools
 import os
 import tempfile
 from collections.abc import Iterator
+from pathlib import Path
 from unittest.mock import patch
+from urllib.parse import urlparse
 
 import cloudpickle
 import fsspec
@@ -19,6 +21,8 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 import zephyr.external_sort as external_sort_module
+from datafusion import col
+from datafusion.object_store import LocalFileSystem as DataFusionLocalFileSystem
 from fsspec.implementations.local import LocalFileSystem
 from iris.env_resources import TaskResources
 from zephyr.external_sort import external_sort_merge
@@ -143,6 +147,19 @@ def test_scatter_reader_uses_virtual_hosted_coreweave_endpoint(monkeypatch):
     assert context.registrations[0][0] == "s3://"
     assert context.registrations[0][2] == "marin-us-east-02a"
     assert "AWS_VIRTUAL_HOSTED_STYLE_REQUEST" not in os.environ
+
+
+def test_datafusion_context_disables_native_disk_spill(tmp_path, monkeypatch):
+    monkeypatch.setenv("TMPDIR", str(tmp_path))
+    monkeypatch.setattr(pa, "cpu_count", lambda: 1)
+    context = datafusion_context(memory_limit_bytes=1_000_000)
+    batches = [pa.record_batch({"value": range(start + 10_000, start, -1)}) for start in range(0, 1_000_000, 10_000)]
+    frame = context.create_dataframe([batches]).sort(col("value").sort())
+
+    with pytest.raises(Exception, match="DiskManager is disabled"):
+        frame.collect()
+
+    assert list(tmp_path.iterdir()) == []
 
 
 def test_scatter_roundtrip_sorted_chunks(tmp_path):
@@ -287,8 +304,7 @@ def test_scatter_with_combiner(tmp_path):
     assert recovered[0] == {"k": "a", "v": 3}
 
 
-def test_merge_sorted_chunks_remote_external_sort_uses_disk_scratch(tmp_path, monkeypatch):
-    """Remote shuffle outputs spill through Iris's disk-backed scratch mount."""
+def test_merge_sorted_chunks_external_runs_use_gcs_urls(tmp_path, monkeypatch):
     items = [{"k": i, "v": i} for i in range(10)]
     data_path = str(tmp_path / "shard-0000/scatter/")
     writer = ScatterWriter(data_path=data_path, key_fn=_key, source_shard=0)
@@ -298,22 +314,53 @@ def test_merge_sorted_chunks_remote_external_sort_uses_disk_scratch(tmp_path, mo
 
     shard = ScatterReader.from_sidecars(scatter_paths, 0)
 
-    # Force external sort with a payload estimate above the merge budget.
-    scratch_root = tmp_path / "cache"
-    scratch_root.mkdir()
-    monkeypatch.setattr(external_sort_module, "SCRATCH_CACHE_PATH", str(scratch_root))
+    remote_root = tmp_path / "gcs"
+    opened_urls: list[str] = []
+
+    class FakeGcsFileSystem:
+        def makedirs(self, path: str, exist_ok: bool) -> None:
+            (remote_root / path).mkdir(parents=True, exist_ok=exist_ok)
+
+        def rm(self, paths: list[str]) -> None:
+            for path in paths:
+                (remote_root / path).unlink()
+
+    def remote_path(url: str) -> Path:
+        parsed = urlparse(url)
+        assert (parsed.scheme, parsed.netloc) == ("gs", "bucket")
+        return remote_root / parsed.path.lstrip("/")
+
+    def fake_url_to_fs(url: str) -> tuple[FakeGcsFileSystem, str]:
+        return FakeGcsFileSystem(), str(remote_path(url).relative_to(remote_root))
+
+    def fake_open_url(url: str, mode: str):
+        opened_urls.append(url)
+        path = remote_path(url)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        return path.open(mode)
+
+    monkeypatch.setattr(external_sort_module, "url_to_fs", fake_url_to_fs, raising=False)
+    monkeypatch.setattr(external_sort_module, "open_url", fake_open_url, raising=False)
+    monkeypatch.setattr(
+        "zephyr.parquet_scan.GoogleCloud",
+        lambda bucket_name: DataFusionLocalFileSystem(prefix=str(remote_root)),
+    )
+
+    # Force Zephyr's explicit external sort with a payload estimate above the merge budget.
     shard.shard_payload_bytes = 1_000_000
 
     with patch("iris.env_resources.TaskResources.from_environment") as mock_res:
         mock_res.return_value = TaskResources(memory_bytes=1_000_000, cpu_cores=1, gpu_count=0, tpu_count=0)
         merged = shard.merge_sorted_chunks(external_sort_dir="gs://bucket/external-sort")
         first = next(merged)
-        spill_dirs = list(scratch_root.glob("zephyr-datafusion-sort-*"))
+        active_runs = [path for path in remote_root.rglob("*") if path.is_file()]
         remaining = list(merged)
 
-    assert len(spill_dirs) == 1
+    assert opened_urls
+    assert all(url.startswith("gs://bucket/external-sort/") for url in opened_urls)
+    assert active_runs
     assert [item["k"] for item in [first, *remaining]] == list(range(10))
-    assert list(scratch_root.iterdir()) == []
+    assert [path for path in remote_root.rglob("*") if path.is_file()] == []
 
 
 def test_scatter_null_keys(tmp_path):
