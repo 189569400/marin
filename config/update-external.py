@@ -30,6 +30,10 @@ VLLM_GPU_RELEASE_CONFIG = EXTERNAL_ROOT / VLLM_CONFIG_NAME / "gpu.toml"
 TPU_FORKS_CONFIG = EXTERNAL_ROOT / VLLM_CONFIG_NAME / "tpu.toml"
 GPU_RELEASE_REPOSITORY = "marin-community/vllm"
 GPU_RELEASE_MANIFEST_NAME = "marin-vllm-gpu-manifest.json"
+XLA_CONFIG_NAME = "xla"
+XLA_PJRT_RELEASE_CONFIG = EXTERNAL_ROOT / XLA_CONFIG_NAME / "pjrt.toml"
+PJRT_RELEASE_REPOSITORY = "marin-community/xla"
+PJRT_RELEASE_MANIFEST_NAME = "marin-xla-pjrt-manifest.json"
 
 
 @dataclass(frozen=True)
@@ -87,6 +91,26 @@ class VllmGpuRelease:
     version: str
     torch_backend: str
     wheels: tuple[VllmGpuWheel, ...]
+
+
+@dataclass(frozen=True)
+class XlaPjrtWheel:
+    architecture: str
+    sm_targets: tuple[str, ...]
+    url: str
+    sha256: str
+
+
+@dataclass(frozen=True)
+class XlaPjrtRelease:
+    release_tag: str
+    source_commit: str
+    upstream_base: str
+    jax_commit: str
+    jax_version: str
+    nightly_index: str
+    version: str
+    wheels: tuple[XlaPjrtWheel, ...]
 
 
 EXTERNAL_PROJECTS = (
@@ -250,10 +274,117 @@ def render_gpu_release_toml(manifest: dict) -> str:
     return "\n".join(lines) + "\n"
 
 
+def pjrt_release_url_prefix(release_tag: str) -> str:
+    """Return the release-asset URL prefix a promoted PJRT wheel is served under."""
+    return f"https://github.com/{PJRT_RELEASE_REPOSITORY}/releases/download/{release_tag}/"
+
+
+def load_xla_pjrt_release(path: Path) -> XlaPjrtRelease:
+    """Load and validate the promoted patched PJRT release.
+
+    Only ``jax-cuda13-pjrt`` carries Marin's XLA change, so a release replaces that one wheel and
+    the stock siblings come from ``nightly_index`` at ``jax_version``. The wheel's version must be
+    that generation plus a local segment naming the fork commit: PEP 440 ignores a local segment
+    when the specifier has none, so that form satisfies the stock plugin's exact
+    ``jax-cuda13-pjrt==<jax_version>`` pin while still identifying the build.
+    """
+    config = tomllib.loads(path.read_text())
+    release = XlaPjrtRelease(
+        release_tag=config["release_tag"],
+        source_commit=config["source_commit"],
+        upstream_base=config["upstream_base"],
+        jax_commit=config["jax_commit"],
+        jax_version=config["jax_version"],
+        nightly_index=config["nightly_index"],
+        version=config["version"],
+        wheels=tuple(
+            XlaPjrtWheel(
+                architecture=wheel["architecture"],
+                sm_targets=tuple(wheel["sm_targets"]),
+                url=wheel["url"],
+                sha256=wheel["sha256"],
+            )
+            for wheel in config["wheels"]
+        ),
+    )
+    for field, value in (
+        ("source_commit", release.source_commit),
+        ("upstream_base", release.upstream_base),
+        ("jax_commit", release.jax_commit),
+    ):
+        if GIT_COMMIT_PATTERN.fullmatch(value) is None:
+            raise ValueError(f"{path}: {field} is not a full Git SHA, found {value!r}")
+    expected_version = f"{release.jax_version}+marin.{release.source_commit[:12]}"
+    if release.version != expected_version:
+        raise ValueError(f"{path}: expected wheel version {expected_version!r}, found {release.version!r}")
+    architectures = tuple(wheel.architecture for wheel in release.wheels)
+    if not architectures or len(set(architectures)) != len(architectures):
+        raise ValueError(f"{path}: expected one or more unique wheel architectures, found {architectures!r}")
+    release_url_prefix = pjrt_release_url_prefix(release.release_tag)
+    for wheel in release.wheels:
+        if not wheel.sm_targets:
+            raise ValueError(f"{path}: {wheel.architecture} must declare at least one SM target")
+        if not wheel.url.startswith(release_url_prefix) or "#" in wheel.url:
+            raise ValueError(f"{path}: {wheel.architecture} wheel URL is not an asset from {release.release_tag}")
+        if f"/jax_cuda13_pjrt-{quote(release.version, safe='')}-" not in wheel.url:
+            raise ValueError(f"{path}: {wheel.architecture} wheel URL does not match version {release.version}")
+        if not wheel.url.endswith(f"_{wheel.architecture}.whl"):
+            raise ValueError(f"{path}: {wheel.architecture} wheel URL does not name that architecture")
+        if SHA256_PATTERN.fullmatch(wheel.sha256) is None:
+            raise ValueError(f"{path}: {wheel.architecture} wheel has invalid SHA-256 {wheel.sha256!r}")
+    return release
+
+
+def render_pjrt_release_toml(manifest: dict) -> str:
+    """Return pjrt.toml text for a promoted PJRT release manifest, or raise if unpromoted.
+
+    ``manifest`` is a parsed ``marin-xla-pjrt-manifest.json``. The wheel URL is rebuilt from its
+    filename with ``+`` percent-encoded, because the manifest stores the raw ``+`` filename while
+    ``load_xla_pjrt_release`` accepts only the ``%2B`` form.
+    """
+    release = manifest["release"]
+    if release.get("status") != "released":
+        raise ValueError(f"expected a promoted 'released' manifest, found status {release.get('status')!r}")
+    validation = manifest.get("validation", {})
+    if validation.get("status") != "passed":
+        raise ValueError("manifest validation did not pass; refusing to pin an unvalidated release")
+    if not validation.get("device_kernel_engaged"):
+        raise ValueError("manifest does not record the device kernel engaging; the wheel's change may be inert")
+    repository = release["repository"]
+    if repository != PJRT_RELEASE_REPOSITORY:
+        raise ValueError(f"expected a {PJRT_RELEASE_REPOSITORY} release, found {repository!r}")
+    release_tag = release["tag"]
+    source = manifest["source"]
+    jax = manifest["jax"]
+    lines = [
+        f'release_tag = "{release_tag}"',
+        f'source_commit = "{source["fork_commit"]}"',
+        f'upstream_base = "{source["upstream_base"]}"',
+        f'jax_commit = "{jax["commit"]}"',
+        f'jax_version = "{jax["version"]}"',
+        f'nightly_index = "{jax["nightly_index"]}"',
+        f'version = "{manifest["distribution"]["version"]}"',
+    ]
+    for platform in manifest["platforms"]:
+        filename = platform["wheel"]["filename"]
+        url = pjrt_release_url_prefix(release_tag) + quote(filename, safe="")
+        sm_targets = ", ".join(f'"{target}"' for target in platform["sm_targets"])
+        lines += [
+            "",
+            "[[wheels]]",
+            f'architecture = "{platform["architecture"]}"',
+            f"sm_targets = [{sm_targets}]",
+            f'url = "{url}"',
+            f'sha256 = "{platform["wheel"]["sha256"]}"',
+        ]
+    return "\n".join(lines) + "\n"
+
+
 def render_pins(
     dependencies: tuple[LockedDependency, ...],
     *,
     vllm_gpu_release: VllmGpuRelease,
+    xla_pjrt_release: XlaPjrtRelease,
     vllm_fork_requirement: str,
     tpu_inference_fork_requirement: str,
 ) -> str:
@@ -306,6 +437,15 @@ def render_pins(
         "        ),"
         for wheel in vllm_gpu_release.wheels
     )
+    xla_wheel_entries = "\n".join(
+        "        XlaPjrtWheel(\n"
+        f'            architecture="{wheel.architecture}",\n'
+        f"            sm_targets={tuple_literal(wheel.sm_targets)},\n"
+        f"            url={wrapped_string_literal(wheel.url, indent='                ')},\n"
+        f'            sha256="{wheel.sha256}",\n'
+        "        ),"
+        for wheel in xla_pjrt_release.wheels
+    )
     return f'''# Copyright The Marin Authors
 # SPDX-License-Identifier: Apache-2.0
 
@@ -313,8 +453,9 @@ def render_pins(
 
 Do not edit this file directly. External project revisions come from their
 ``config/external/<name>/uv.lock`` files, the promoted GPU vLLM release comes
-from ``config/external/vllm/gpu.toml``, and TPU serving requirements
-come from the root ``uv.lock``.
+from ``config/external/vllm/gpu.toml``, the promoted patched PJRT release comes
+from ``config/external/xla/pjrt.toml``, and TPU serving requirements come from
+the root ``uv.lock``.
 """
 
 from dataclasses import dataclass
@@ -360,6 +501,36 @@ class VllmGpuRelease:
     wheels: tuple[VllmGpuWheel, ...]
 
 
+@dataclass(frozen=True)
+class XlaPjrtWheel:
+    """One architecture-specific wheel from a promoted Marin XLA PJRT release."""
+
+    architecture: str
+    sm_targets: tuple[str, ...]
+    url: str
+    sha256: str
+
+
+@dataclass(frozen=True)
+class XlaPjrtRelease:
+    """A patched ``jax-cuda13-pjrt`` build and the stock sibling generation it pairs with.
+
+    Marin's XLA change compiles into the GPU PJRT plugin alone, so ``jax``, ``jaxlib`` and
+    ``jax-cuda13-plugin`` install stock from ``nightly_index`` at ``jax_version``. They are not
+    independently choosable: the plugin carries an exact ``jax-cuda13-pjrt==`` pin and shares an
+    ABI with it, so the siblings must track the jax revision the wheel was built from.
+    """
+
+    release_tag: str
+    source_commit: str
+    upstream_base: str
+    jax_commit: str
+    jax_version: str
+    nightly_index: str
+    version: str
+    wheels: tuple[XlaPjrtWheel, ...]
+
+
 {entries}
 
 VLLM_GPU_RELEASE = VllmGpuRelease(
@@ -369,6 +540,19 @@ VLLM_GPU_RELEASE = VllmGpuRelease(
     torch_backend="{vllm_gpu_release.torch_backend}",
     wheels=(
 {wheel_entries}
+    ),
+)
+
+XLA_PJRT_RELEASE = XlaPjrtRelease(
+    release_tag="{xla_pjrt_release.release_tag}",
+    source_commit="{xla_pjrt_release.source_commit}",
+    upstream_base="{xla_pjrt_release.upstream_base}",
+    jax_commit="{xla_pjrt_release.jax_commit}",
+    jax_version="{xla_pjrt_release.jax_version}",
+    nightly_index="{xla_pjrt_release.nightly_index}",
+    version="{xla_pjrt_release.version}",
+    wheels=(
+{xla_wheel_entries}
     ),
 )
 
@@ -508,11 +692,12 @@ def project_by_name(name: str) -> ExternalProject:
 
 
 def regenerate_generated_pins(dependencies: tuple[LockedDependency, ...], *, check: bool) -> bool:
-    """Render external_dependencies.py from the locks, TPU fork pins, and promoted GPU release.
+    """Render external_dependencies.py from the locks, fork pins, and promoted releases.
 
     Returns whether the generated file already matched (the drift signal `--check` reports on).
     """
     vllm_gpu_release = load_vllm_gpu_release(VLLM_GPU_RELEASE_CONFIG)
+    xla_pjrt_release = load_xla_pjrt_release(XLA_PJRT_RELEASE_CONFIG)
     vllm_source = tpu_fork_source(TPU_FORKS_CONFIG, "vllm")
     tpu_inference_source = tpu_fork_source(TPU_FORKS_CONFIG, "tpu-inference")
     return synchronize_file(
@@ -520,6 +705,7 @@ def regenerate_generated_pins(dependencies: tuple[LockedDependency, ...], *, che
         render_pins(
             dependencies,
             vllm_gpu_release=vllm_gpu_release,
+            xla_pjrt_release=xla_pjrt_release,
             vllm_fork_requirement=f"vllm @ git+{vllm_source.repository}@{vllm_source.commit}",
             tpu_inference_fork_requirement=(
                 f"tpu-inference @ git+{tpu_inference_source.repository}@{tpu_inference_source.commit}"
@@ -553,6 +739,30 @@ def promote_gpu_release(manifest_path: Path) -> None:
     print(f"re-pinned vllm GPU release {manifest['release']['tag']} from {manifest_path}")
 
 
+def promote_pjrt_release(manifest_path: Path) -> None:
+    """Re-pin pjrt.toml from a promoted manifest and regenerate external_dependencies.py.
+
+    ``manifest_path`` is a ``marin-xla-pjrt-manifest.json`` downloaded from the fork release; the
+    fork's release pipeline is the only writer of that artifact. The rendered pin is validated on a
+    staging file before it atomically replaces the canonical one, so a manifest that renders but
+    violates a loader invariant leaves the existing pin in place.
+    """
+    manifest = json.loads(manifest_path.read_text())
+    rendered = render_pjrt_release_toml(manifest)
+    directory = XLA_PJRT_RELEASE_CONFIG.parent
+    with tempfile.NamedTemporaryFile("w", dir=directory, prefix="pjrt.", suffix=".toml.tmp", delete=False) as handle:
+        handle.write(rendered)
+        staging = Path(handle.name)
+    try:
+        load_xla_pjrt_release(staging)
+        staging.replace(XLA_PJRT_RELEASE_CONFIG)
+    finally:
+        staging.unlink(missing_ok=True)
+    dependencies = tuple(locked_dependency(project) for project in EXTERNAL_PROJECTS)
+    regenerate_generated_pins(dependencies, check=False)
+    print(f"re-pinned XLA PJRT release {manifest['release']['tag']} from {manifest_path}")
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Upgrade external uv locks and package immutable external runtime inputs."
@@ -560,9 +770,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "projects",
         nargs="*",
-        choices=(*(project.config_name for project in EXTERNAL_PROJECTS), VLLM_CONFIG_NAME),
+        choices=(*(project.config_name for project in EXTERNAL_PROJECTS), VLLM_CONFIG_NAME, XLA_CONFIG_NAME),
         metavar="PROJECT",
-        help="Git projects to advance, or vllm to regenerate its promoted GPU release (default: all Git projects)",
+        help="Git projects to advance, or vllm/xla to regenerate a promoted release (default: all Git projects)",
     )
     parser.add_argument(
         "--check",
@@ -583,9 +793,21 @@ def parse_args() -> argparse.Namespace:
             f"{GPU_RELEASE_MANIFEST_NAME}, then regenerate the pins"
         ),
     )
+    parser.add_argument(
+        "--promote-pjrt-release",
+        type=Path,
+        metavar="MANIFEST",
+        help=(
+            f"re-pin config/external/xla/pjrt.toml from a promoted "
+            f"{PJRT_RELEASE_MANIFEST_NAME}, then regenerate the pins"
+        ),
+    )
     args = parser.parse_args()
-    if args.promote_gpu_release is not None and (args.check or args.projects or args.summary_file):
-        parser.error("--promote-gpu-release runs on its own; drop --check, PROJECT, and --summary-file")
+    promotions = [args.promote_gpu_release, args.promote_pjrt_release]
+    if any(p is not None for p in promotions) and (args.check or args.projects or args.summary_file):
+        parser.error("a --promote-* flag runs on its own; drop --check, PROJECT, and --summary-file")
+    if all(p is not None for p in promotions):
+        parser.error("promote one release at a time")
     return args
 
 
@@ -594,7 +816,11 @@ def main() -> None:
     if args.promote_gpu_release is not None:
         promote_gpu_release(args.promote_gpu_release)
         return
-    selected = tuple(project_by_name(name) for name in args.projects if name != VLLM_CONFIG_NAME)
+    if args.promote_pjrt_release is not None:
+        promote_pjrt_release(args.promote_pjrt_release)
+        return
+    generated_only = (VLLM_CONFIG_NAME, XLA_CONFIG_NAME)
+    selected = tuple(project_by_name(name) for name in args.projects if name not in generated_only)
     if not args.projects:
         selected = EXTERNAL_PROJECTS
     previous_dependencies = tuple(locked_dependency(project) for project in EXTERNAL_PROJECTS)
@@ -623,6 +849,13 @@ def main() -> None:
         f"resolved vllm GPU release: {vllm_gpu_release.version} "
         f"source={vllm_gpu_release.source_commit} architectures="
         f"{','.join(wheel.architecture for wheel in vllm_gpu_release.wheels)}"
+    )
+    xla_pjrt_release = load_xla_pjrt_release(XLA_PJRT_RELEASE_CONFIG)
+    print(
+        f"resolved XLA PJRT release: {xla_pjrt_release.version} "
+        f"source={xla_pjrt_release.source_commit} base={xla_pjrt_release.upstream_base} "
+        f"jax={xla_pjrt_release.jax_version} architectures="
+        f"{','.join(wheel.architecture for wheel in xla_pjrt_release.wheels)}"
     )
     if args.summary_file is not None:
         updates = dependency_updates(previous_dependencies, dependencies)

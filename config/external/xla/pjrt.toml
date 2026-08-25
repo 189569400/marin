@@ -1,0 +1,24 @@
+# PLACEHOLDER -- NOT A REAL PIN. DO NOT COMMIT.
+# The sha256 below is 0x11... filler and the release tag names a release that does not exist yet.
+# It exists only so the loader, generator, overlay, and tests could be exercised before the fork
+# publishes its first promoted release. Replace it by promoting that release:
+#
+#   uv run config/update-external.py --promote-pjrt-release marin-xla-pjrt-manifest.json
+#
+# Promoted Marin XLA PJRT release. Generated from the fork's release manifest; do not hand-edit.
+# Only jax-cuda13-pjrt carries Marin's XLA change. Its siblings install stock from the nightly
+# index at `jax_version`.
+
+release_tag = "marin-xla-pjrt-20260825-d6d3132a90da"
+source_commit = "d6d3132a90dada14d570b66da38eccb7f6d774a3"
+upstream_base = "e5d008bb03d9b133b0881daf3d108adea8e6625b"
+jax_commit = "eecec8db71270f6dafd5585f8dbca1203ca3eed3"
+jax_version = "0.11.2.dev20260824"
+nightly_index = "https://us-python.pkg.dev/ml-oss-artifacts-published/jax-public-nightly-artifacts-registry"
+version = "0.11.2.dev20260824+marin.d6d3132a90da"
+
+[[wheels]]
+architecture = "aarch64"
+sm_targets = ["10.0"]
+url = "https://github.com/marin-community/xla/releases/download/marin-xla-pjrt-20260825-d6d3132a90da/jax_cuda13_pjrt-0.11.2.dev20260824%2Bmarin.d6d3132a90da-py3-none-manylinux_2_27_aarch64.whl"
+sha256 = "1111111111111111111111111111111111111111111111111111111111111111"
