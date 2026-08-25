@@ -14,6 +14,17 @@ architecture-specific wheel URLs and SHA-256 digests. It is updated from the
 release manifest only after the H100 and GB200 publication gates pass. It is
 not a uv project and the nightly update does not advance it.
 
+`xla/pjrt.toml` records the promoted patched `jax-cuda13-pjrt` build from Marin's
+XLA fork, together with the stock jax generation it pairs with. It is not a uv
+project and the nightly update does not advance it. Marin's XLA change compiles
+into the GPU PJRT plugin alone, so a release replaces that one wheel; `jax`,
+`jaxlib`, and `jax-cuda13-plugin` install stock from the nightly index at
+`jax_version`. Those siblings are not independently choosable, because the plugin
+carries an exact `jax-cuda13-pjrt==` pin and shares an ABI with it. The workspace
+`gpu` extra stays on a stable jax; the promoted runtime is an opt-in overlay
+applied by `marin.training.pjrt_release` on the expert-parallel GPU runs that need
+the ragged all-to-all device kernel.
+
 `vllm/tpu.toml` records the `vllm` and `tpu-inference` fork SHAs for the
 TPU serving stack, which runs from an isolated uvx env rather than the workspace.
 It is not a uv project either; refresh it through
@@ -36,6 +47,14 @@ only the promoted vLLM release after editing `vllm/gpu.toml` with:
 
 ```bash
 uv run config/update-external.py vllm
+```
+
+Re-pin a promoted release from the manifest its fork release publishes, which
+also regenerates the packaged pins:
+
+```bash
+uv run config/update-external.py --promote-gpu-release marin-vllm-gpu-manifest.json
+uv run config/update-external.py --promote-pjrt-release marin-xla-pjrt-manifest.json
 ```
 
 The generated module also carries the isolated TPU-vLLM requirements from

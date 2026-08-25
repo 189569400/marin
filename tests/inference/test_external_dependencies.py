@@ -131,3 +131,88 @@ def test_promote_gpu_release_keeps_the_pin_when_the_rendered_wheel_fails_validat
         update_external.promote_gpu_release(manifest_path)
     assert pin.read_text() == original
     assert not list(tmp_path.glob("gpu.*.toml.tmp"))
+
+
+def _promoted_pjrt_manifest() -> dict:
+    fork_commit = "c" * 40
+    version = f"0.11.2.dev20260824+marin.{fork_commit[:12]}"
+    return {
+        "release": {
+            "status": "released",
+            "tag": "marin-xla-pjrt-20260824-cccccccccccc",
+            "repository": "marin-community/xla",
+        },
+        "validation": {"status": "passed", "device_kernel_engaged": True},
+        "source": {"fork_commit": fork_commit, "upstream_base": "d" * 40},
+        "jax": {
+            "commit": "e" * 40,
+            "version": "0.11.2.dev20260824",
+            "nightly_index": "https://example.invalid/nightly",
+        },
+        "distribution": {"version": version},
+        "platforms": [
+            {
+                "architecture": "aarch64",
+                "sm_targets": ["10.0"],
+                "wheel": {
+                    "filename": f"jax_cuda13_pjrt-{version}-py3-none-manylinux_2_27_aarch64.whl",
+                    "sha256": "f" * 64,
+                },
+            },
+        ],
+    }
+
+
+def test_render_pjrt_release_toml_reencodes_the_wheel_url_and_round_trips(tmp_path):
+    update_external = _update_external()
+    rendered = update_external.render_pjrt_release_toml(_promoted_pjrt_manifest())
+
+    # The manifest carries the raw '+' filename; the pin must percent-encode it so the
+    # loader's quote(version, safe='') URL check passes.
+    assert "%2Bmarin.cccccccccccc-" in rendered
+    assert "+marin.cccccccccccc-" not in rendered
+
+    path = tmp_path / "pjrt.toml"
+    path.write_text(rendered)
+    release = update_external.load_xla_pjrt_release(path)
+    assert release.release_tag == "marin-xla-pjrt-20260824-cccccccccccc"
+    assert release.jax_version == "0.11.2.dev20260824"
+    assert [wheel.architecture for wheel in release.wheels] == ["aarch64"]
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        lambda m: m["release"].__setitem__("status", "candidate"),
+        lambda m: m["validation"].__setitem__("status", "pending"),
+        lambda m: m["validation"].__setitem__("device_kernel_engaged", False),
+        lambda m: m["release"].__setitem__("repository", "someone-else/xla"),
+    ],
+    ids=["unpromoted", "unvalidated", "device-kernel-inert", "foreign-repository"],
+)
+def test_render_pjrt_release_toml_refuses_an_unpromoted_manifest(mutation):
+    # device-kernel-inert matters as much as the others: a wheel whose XLA change never engages
+    # still passes correctness and still benchmarks, as a null result.
+    update_external = _update_external()
+    manifest = _promoted_pjrt_manifest()
+    mutation(manifest)
+    with pytest.raises(ValueError):
+        update_external.render_pjrt_release_toml(manifest)
+
+
+def test_promote_pjrt_release_keeps_the_pin_when_the_rendered_wheel_fails_validation(tmp_path, monkeypatch):
+    update_external = _update_external()
+    pin = tmp_path / "pjrt.toml"
+    original = 'release_tag = "keep-me"\n'
+    pin.write_text(original)
+    monkeypatch.setattr(update_external, "XLA_PJRT_RELEASE_CONFIG", pin)
+
+    manifest = _promoted_pjrt_manifest()
+    manifest["platforms"][0]["wheel"]["sha256"] = "not-a-sha"
+    manifest_path = tmp_path / "manifest.json"
+    manifest_path.write_text(json.dumps(manifest))
+
+    with pytest.raises(ValueError):
+        update_external.promote_pjrt_release(manifest_path)
+    assert pin.read_text() == original
+    assert not list(tmp_path.glob("pjrt.*.toml.tmp"))

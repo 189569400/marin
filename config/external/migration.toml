@@ -86,6 +86,22 @@ nuances = [
     "A base that crosses a CUDA/torch or vLLM stable-ABI boundary is a migration. The wheel verifier and the fork release gate both name the extension (vllm._C_stable_libtorch on CUDA 13); audit them when the base moves across such a boundary.",
 ]
 
+[xla]
+upstream = "https://github.com/openxla/xla.git"
+pin = "release:xla/pjrt.toml"
+branch = "main"
+base_select = "derived"
+derived_from = "jax:MODULE.bazel"
+e2e = "experiments/grug/moe_hero_ep/train.py"
+blocker_assignee = "mcwitt"
+nuances = [
+    "The pin is a prebuilt wheel. The fork's release pipeline compiles `main` into an immutable wheel under a release tag; pjrt.toml records the tag, source commit, jax pairing, and per-arch url+sha256. Stage the rebase on `main-next`, push it, then dispatch the whole pipeline on that ref: `gh workflow run marin-pjrt.yaml --repo marin-community/xla --ref main-next`. Unlike the two-workflow vllm-gpu pipeline, marin-pjrt.yaml is one linear workflow, so a single dispatch builds, publishes the candidate, validates on GB200, and promotes; there is no separate release dispatch and no candidate_tag input. Then `gh release download <release_tag> --repo marin-community/xla --pattern marin-xla-pjrt-manifest.json` and `uv run config/update-external.py --promote-pjrt-release marin-xla-pjrt-manifest.json`. Dispatching fork workflows needs `actions:write` on marin-community/xla.",
+    "`main` is protected against force-push and deletion, which is what keeps an unattended refresh off the stable branch. A refresh never merges into `main`: a squash merge would leave the old base as the merge-base, and the fork's preflight would then reject the new jax pairing. `main` moves only when an admin hard-swaps it to the reviewed `main-next`, which is the same commit the pin already names, so no re-pin follows that promotion.",
+    "Only jax-cuda13-pjrt carries the change. jax, jaxlib and jax-cuda13-plugin install stock at the generation `jax_version` names, and are not independently choosable: the plugin pins an exact jax-cuda13-pjrt version and shares an ABI with it.",
+    "Do not rebase onto an arbitrary upstream main tip. jax archive_overrides an exact XLA tarball by integrity hash and draws its build graph from XLA-side module extensions, so the two co-evolve daily. Eligible bases are only XLA commits that a published jax generation pins, and the fork's preflight fails the build in seconds if the base and jax_commit disagree in either direction.",
+    "The generation must have published sibling wheels, which today means a jax nightly. Once a stable jax release pins an XLA at or after 79bf62815c7cadfd263d5cdcd4e7116df13f647d, move to that stable base and take the three siblings from PyPI instead of the nightly index.",
+]
+
 [evalchemy]
 upstream = "https://github.com/mlfoundations/evalchemy.git"
 pin = "isolated_project"
