@@ -29,11 +29,7 @@ class ObjectStoreRegistry(Protocol):
 
 
 def datafusion_context(*, memory_limit_bytes: int | None = None) -> SessionContext:
-    """Create a DataFusion context sized for one Zephyr shard task.
-
-    DataFusion's native disk manager is disabled. Zephyr bounds large shuffle
-    merges itself with explicit Parquet runs on the stage filesystem.
-    """
+    """Create a memory-bounded DataFusion context with native disk spill disabled."""
     config = SessionConfig().with_batch_size(_DATAFUSION_BATCH_SIZE).with_target_partitions(max(1, pa.cpu_count()))
     runtime = RuntimeEnvBuilder().with_disk_manager_disabled()
     if memory_limit_bytes is not None:
@@ -109,6 +105,6 @@ def scan_parquet(
     schema: pa.Schema | None = None,
     sorted_by: tuple[str, ...] = (),
 ) -> DataFrame:
-    """Scan Parquet while declaring on-disk ordering for merge optimization."""
+    """Scan Parquet with optional on-disk ordering for merge optimization."""
     file_sort_order = [[col(name).sort() for name in sorted_by]] if sorted_by else None
     return context.read_parquet(path, schema=schema, file_sort_order=file_sort_order)

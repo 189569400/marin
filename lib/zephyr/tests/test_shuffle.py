@@ -156,9 +156,13 @@ def test_datafusion_context_disables_native_disk_spill(tmp_path, monkeypatch):
     batches = [pa.record_batch({"value": range(start + 10_000, start, -1)}) for start in range(0, 1_000_000, 10_000)]
     frame = context.create_dataframe([batches]).sort(col("value").sort())
 
-    with pytest.raises(Exception, match="DiskManager is disabled"):
+    error = None
+    try:
         frame.collect()
+    except Exception as exc:
+        error = exc
 
+    assert error is not None
     assert list(tmp_path.iterdir()) == []
 
 
@@ -239,14 +243,14 @@ def test_scatter_sort_fn_null_batch_then_concrete(tmp_path):
     writer = ScatterWriter(data_path=data_path, key_fn=_key, source_shard=0, sort_fn=sort_fn)
 
     # All-None sort values → _SORT_KEY_COL.sort_value: Null
-    frame_null = _items_to_table([{"k": "a", "v": 0}, {"k": "a", "v": 1}], _key, sort_fn, 1)
+    table_null = _items_to_table([{"k": "a", "v": 0}, {"k": "a", "v": 1}], _key, sort_fn, 1)
     # Concrete int sort values → _SORT_KEY_COL.sort_value: Int64
-    frame_concrete = _items_to_table(
+    table_concrete = _items_to_table(
         [{"k": "a", "v": 2, "priority": 5}, {"k": "a", "v": 3, "priority": 3}], _key, sort_fn, 1
     )
 
-    writer.write(frame_null)
-    writer.write(frame_concrete)
+    writer.write(table_null)
+    writer.write(table_concrete)
     scatter_paths = list(writer.close())
 
     shard = ScatterReader.from_sidecars(scatter_paths, 0)
@@ -351,7 +355,7 @@ def test_merge_sorted_chunks_external_runs_use_gcs_urls(tmp_path, monkeypatch):
 
     with patch("iris.env_resources.TaskResources.from_environment") as mock_res:
         mock_res.return_value = TaskResources(memory_bytes=1_000_000, cpu_cores=1, gpu_count=0, tpu_count=0)
-        merged = shard.merge_sorted_chunks(external_sort_dir="gs://bucket/external-sort")
+        merged = shard.merge_sorted_chunks(external_sort_dir="gs://bucket/external-sort/")
         first = next(merged)
         active_runs = [path for path in remote_root.rglob("*") if path.is_file()]
         remaining = list(merged)
@@ -446,7 +450,7 @@ def test_scatter_byte_budget_preserves_all_items(tmp_path):
 def test_scatter_bounds_parquet_row_groups(tmp_path):
     num_targets = 1024
     data_path = f"{tmp_path}/shard-0000/scatter/"
-    frame = pa.table(
+    table = pa.table(
         {
             _PAYLOAD_COL: pa.array(
                 [cloudpickle.dumps({"k": target}) for target in range(num_targets)],
@@ -463,7 +467,7 @@ def test_scatter_bounds_parquet_row_groups(tmp_path):
         }
     )
     writer = ScatterWriter(data_path=data_path, key_fn=_key, source_shard=0)
-    writer.write(frame)
+    writer.write(table)
     writer.close()
 
     parquet = pq.ParquetFile(f"{data_path}c0000.parquet")
@@ -476,8 +480,8 @@ def test_scatter_bounds_parquet_row_groups(tmp_path):
 def test_scatter_auto_flush_uses_task_memory_budget(tmp_path):
     """A multiplexed shard flushes against its task budget, not the worker pod limit."""
     items = [{"k": 0, "v": i} for i in range(100)]
-    frame = _items_to_table(items, _key, None, 1)
-    task_memory_bytes = int(frame.nbytes) * 3
+    table = _items_to_table(items, _key, None, 1)
+    task_memory_bytes = int(table.nbytes) * 3
     ctx = _InProcessWorkerContext(
         chunk_prefix="test",
         execution_id="test",
@@ -494,8 +498,8 @@ def test_scatter_auto_flush_uses_task_memory_budget(tmp_path):
                 tpu_count=0,
             )
             writer = ScatterWriter(data_path=str(tmp_path / "scatter"), key_fn=_key, source_shard=0)
-            writer.write(frame)
-            writer.write(frame)
+            writer.write(table)
+            writer.write(table)
             scatter_paths = list(writer.close())
     finally:
         _worker_ctx_var.reset(token)

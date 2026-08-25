@@ -16,6 +16,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 from datafusion import DataFrame, SessionContext, col
 from rigging.filesystem.factory import open_url, url_to_fs
+from rigging.filesystem.storage_path import prefix_join
 
 from zephyr.parquet_scan import register_object_stores, scan_parquet
 
@@ -71,7 +72,10 @@ def external_sort_merge(
 
     def write_run(frames: list[DataFrame], pass_index: int, run_index: int) -> _SpillRun:
         run_name = f"pass-{pass_index:04d}-run-{run_index:04d}.parquet"
-        run = _SpillRun(url=f"{external_sort_dir}/{run_name}", path=f"{spill_dir}/{run_name}")
+        run = _SpillRun(
+            url=prefix_join(external_sort_dir, run_name),
+            path=prefix_join(spill_dir, run_name),
+        )
         spill_files.add(run.path)
         merged = merged_frame(frames, sort_key)
         with open_url(run.url, "wb") as output:

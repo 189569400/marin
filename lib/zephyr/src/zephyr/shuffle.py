@@ -689,16 +689,10 @@ def _write_scatter(
     sort_fn: Callable | None = None,
     combiner_fn: Callable | None = None,
 ) -> ListShard:
-    """Route items to target shards, buffer, sort, and flush as Parquet chunk files.
-
-    Routing and sort keys are computed here (in Python, since ``key_fn`` and
-    ``sort_fn`` are arbitrary callables) and embedded as Arrow columns. Items
-    are batched into tables.
-    Writes Parquet chunk files plus one ``metadata.msgpack`` sidecar.
+    """Write items as sorted Parquet chunks routed across target shards.
 
     Returns:
-        A ListShard wrapping the data file path (as the existing scatter
-        plumbing expects a list of paths).
+        A shard containing the scatter data path.
     """
     with ScatterWriter(
         data_path=data_path,
