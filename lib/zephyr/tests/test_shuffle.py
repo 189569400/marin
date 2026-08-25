@@ -30,6 +30,7 @@ from zephyr.shuffle import (
     _SORT_KEY_COL,
     ScatterReader,
     ScatterWriter,
+    _ChunkFile,
     _dataframe_to_items,
     _items_to_dataframe,
     _Sidecar,
@@ -128,7 +129,11 @@ def test_scatter_reader_uses_virtual_hosted_coreweave_endpoint(monkeypatch):
     monkeypatch.delenv("AWS_ENDPOINT_URL_S3", raising=False)
     monkeypatch.setattr(pl, "scan_parquet", scan_parquet)
 
-    reader = ScatterReader(chunk_paths=[path], target_shard=0, avg_item_bytes=1.0)
+    reader = ScatterReader(
+        chunk_files=[_ChunkFile(path=path, schema=frame.collect_schema())],
+        target_shard=0,
+        avg_item_bytes=1.0,
+    )
     rows = reader.get_frames()[0].collect().to_dicts()
 
     assert len(rows) == 1
@@ -265,6 +270,37 @@ def test_merge_sorted_chunks_cross_shard_null_sort_value(tmp_path):
     # file but Int64 in shard 1's file; pl.merge_sorted requires identical schemas.
     merged = list(shard.merge_sorted_chunks(external_sort_dir=str(tmp_path / "sort")))
     assert sorted(x["v"] for x in merged) == [0, 1, 2, 3]
+
+
+def test_scatter_reader_unifies_schemas_without_collecting_file_schemas(tmp_path, monkeypatch):
+    """Sidecar schemas eliminate Parquet footer reads during schema unification."""
+
+    def sort_fn(item):
+        return item.get("priority")
+
+    paths = []
+    for source_shard, items in [
+        (0, [{"k": "a", "v": 0}]),
+        (1, [{"k": "a", "v": 1, "priority": 5}]),
+    ]:
+        writer = ScatterWriter(
+            data_path=str(tmp_path / f"shard-{source_shard:04d}/scatter/"),
+            key_fn=_key,
+            source_shard=source_shard,
+            sort_fn=sort_fn,
+        )
+        writer.write(_items_to_dataframe(items, _key, sort_fn, 1))
+        paths.extend(writer.close())
+
+    reader = ScatterReader.from_sidecars(paths, target_shard=0)
+
+    def unexpected_collect_schema(_frame):
+        raise AssertionError("input schema was read from the Parquet file")
+
+    monkeypatch.setattr(pl.LazyFrame, "collect_schema", unexpected_collect_schema)
+
+    merged = list(reader.merge_sorted_chunks(external_sort_dir=str(tmp_path / "sort")))
+    assert sorted(item["v"] for item in merged) == [0, 1]
 
 
 def test_scatter_with_combiner(tmp_path):
@@ -415,7 +451,12 @@ def test_scatter_bounds_parquet_row_groups(tmp_path):
     parquet = pq.ParquetFile(f"{data_path}c0000.parquet")
     assert parquet.metadata.num_row_groups <= _SCATTER_MAX_ROW_GROUPS_PER_CHUNK
 
-    reader = ScatterReader(chunk_paths=[f"{data_path}c0000.parquet"], target_shard=513, avg_item_bytes=1)
+    chunk_path = f"{data_path}c0000.parquet"
+    reader = ScatterReader(
+        chunk_files=[_ChunkFile(path=chunk_path, schema=pl.scan_parquet(chunk_path).collect_schema())],
+        target_shard=513,
+        avg_item_bytes=1,
+    )
     assert _read_shard(reader) == [{"k": 513}]
 
 
