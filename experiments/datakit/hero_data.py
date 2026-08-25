@@ -119,6 +119,40 @@ FUZZY_DUPS_ID = "dedup_709f5997"
 VERIFIED_FUZZY_DUPS_PATH = "datakit/verify_fuzzy_dups_c757e4f0"
 
 
+@dataclass(frozen=True)
+class QualityPin:
+    """A quality scorer's identity: the bytes it reads and the tokens it eats."""
+
+    name: str
+    """Value written into the score rows' ``model`` column."""
+
+    model_sha256: str
+    """Digest over the deployed model directory, as
+    ``score_corpus.model_dir_sha256`` computes it: every file under the root,
+    addressed relative to it, folded in bytewise path order. Scoring refuses to
+    write from a directory that digests to anything else, so the path's claim
+    about which model produced the scores under it is checked, not asserted."""
+
+    calibration_sha256: str
+    """Digest checked against the calibration file before scoring."""
+
+    tokenizer: TokenizerPin
+    """Which tokenization the scorer reads. Folded in structurally: :func:`quality`
+    makes :func:`tokenized` a dependency rather than naming its leaf."""
+
+    version: int
+    """Bump to rescore the corpus under an unchanged model and calibration."""
+
+
+NEMOTRON_88K = QualityPin(
+    name="nemotron88k_v1",
+    model_sha256="e1be09c903bf7a926046bac97d40db050ca399fbb336c7541df42dc8cf6eda10",
+    calibration_sha256="1a1dcfd31c20d9f3879878d617f0f8fb0b6898c4445885ffae29ebea63738fd8",
+    tokenizer=NEMOTRON_TOKENIZER,
+    version=1,
+)
+
+
 def _refuse_to_run(output_path: str) -> NoReturn:
     """Fail loudly: these steps describe data that already exists."""
     raise AssertionError(
@@ -177,6 +211,26 @@ def minhash(source: str) -> StepSpec:
     """Return the MinHash signatures for ``source``, keyed off its normalized output."""
     steps = zephyr_datakit_steps({source: _normalize_step(source)})
     return _read_only(steps.minhash[source])
+
+
+def quality(source: str, quality_model: QualityPin = NEMOTRON_88K) -> StepSpec:
+    """Return scorer-keyed quality scores for ``source``.
+
+    Model and calibration digests are part of the step hash and are validated by
+    the corpus scorer. Tokenization is a dependency, so every scorer input moves
+    the output path when its identity changes.
+    """
+    return StepSpec(
+        name=f"datakit/quality/{source}",
+        deps=[tokenized(source, quality_model.tokenizer)],
+        hash_attrs={
+            "model": quality_model.name,
+            "model_sha256": quality_model.model_sha256,
+            "calibration_sha256": quality_model.calibration_sha256,
+            "version": quality_model.version,
+        },
+        fn=_refuse_to_run,
+    )
 
 
 def exact_dups() -> StepSpec:

@@ -12,6 +12,7 @@ nothing behind it, or at a tokenize output built from a different normalize.
 """
 
 import json
+from dataclasses import replace
 
 import pytest
 from marin.datakit.sources import all_sources
@@ -98,3 +99,26 @@ def test_repointing_a_dedup_pin_changes_dependency_identity(monkeypatch):
 def test_unknown_source_is_rejected():
     with pytest.raises(KeyError):
         hero_data.normalized("no-such-source")
+
+
+@pytest.mark.parametrize(
+    "field, value",
+    [
+        ("version", 2),
+        ("model_sha256", "0" * 64),
+        ("calibration_sha256", "0" * 64),
+        ("name", "some-other-scorer"),
+        ("tokenizer", hero_data.MARIN_TOKENIZER),
+    ],
+)
+def test_quality_path_identifies_the_scorer(field, value):
+    """Any scorer input change must move the output path."""
+    base = hero_data.NEMOTRON_88K
+    changed = replace(base, **{field: value})
+    assert hero_data.quality("stack-v3", changed).output_path != hero_data.quality("stack-v3", base).output_path
+
+
+def test_quality_refuses_to_run():
+    step = hero_data.quality("stack-v3")
+    with pytest.raises(AssertionError, match="must never execute"):
+        step.fn(step.output_path)
